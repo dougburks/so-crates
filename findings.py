@@ -10,6 +10,7 @@ password, even where the record keeps one.
 import json
 import sqlite3
 
+import shark_protocols
 from db import (
     _build_search_terms,
     _build_where_conditions,
@@ -287,6 +288,12 @@ RULES = (
          _in('bacnet', 'service', ['reinitializeDevice', 'deviceCommunicationControl']),
          lambda b: _join(b.get('service'), b.get('state'), b.get('result')),
          'A building controller told to restart, or to stop talking, over the network.'),
+    Rule('knxip_programming', 'high', 'knxip', 'KNX device programmed or reset',
+         _has('knxip', 'programming', sorted(shark_protocols.KNX_PROGRAMMING)),
+         lambda b: _list([m for m in b.get('management', ()) if m.split(' ', 1)[0] in shark_protocols.KNX_PROGRAMMING]),
+         "A KNX device's individual address, memory or properties written, or the device restarted or reset "
+         "to factory settings, through a KNXnet/IP gateway - what ETS does when commissioning, and what "
+         "anyone who reaches a gateway without KNX IP Secure can do."),
     Rule('goose_anomaly', 'high', 'goose', 'GOOSE state number jumped or reset',
          f"{_j('goose', 'anomaly')} IS NOT NULL",
          lambda b: b.get('anomaly', ''),
@@ -395,7 +402,7 @@ RULES = (
          "Messages or a channel topic that read as a botnet's orders - !download, !ddos.syn, .scan... - on an "
          'IRC connection: a bot taking commands from its herder, or the herder giving them.'),
     Rule('zabbix_remote_command', 'high', 'zabbix', 'Zabbix running commands',
-         f"EXISTS (SELECT 1 FROM json_each(json_data, '$.zabbix.commands'))",
+         "EXISTS (SELECT 1 FROM json_each(json_data, '$.zabbix.commands'))",
          _zabbix_commands,
          'system.run, a remote command or a script: Zabbix running a shell command on an agent - remote code '
          'execution by design, and an attacker\'s once they hold a server, run a rogue one an agent trusts, or '
@@ -631,6 +638,23 @@ RULES = (
          _in('syslog', 'severity', ['emerg', 'alert', 'crit']),
          lambda b: _join(b.get('hostname'), b.get('program'), ('-', (b.get('message') or '')[:120])),
          'A device logging an emergency, alert or critical condition.'),
+    Rule('wsd_reflector', 'medium', 'wsd', 'WS-Discovery answering a request sent to it with more',
+         f"{_j('wsd', 'amplification')} > 1",
+         lambda b: _join(f"{b['amplification']:g}x amplification -", b.get('response'),
+                         f"({b.get('response_bytes') or 0:,} bytes back for {b.get('request_bytes') or 0:,})",
+                         ('for', 'a message that isn\'t WS-Discovery' if b.get('message') == 'invalid' else '')),
+         'WS-Discovery is meant for the local network, asked by multicast. A device that answers a request '
+         'sent straight to it with more than it was sent - many answer even junk with a SOAP fault - is a '
+         "reflector: with the request's source address forged, its larger reply goes to the victim, as in the "
+         '2019 attacks. Keep UDP 3702 off the internet.'),
+
+    Rule('knxip_open_connection', 'medium', 'knxip', 'KNXnet/IP connection accepted without KNX IP Secure',
+         f"{_j('knxip', 'status')} = 'accepted' AND {_j('knxip', 'secure')} IS NULL",
+         lambda b: _join(b.get('connection_type'), ('as', b.get('tunnel_address')),
+                         ('-', f"{len(b['group_writes'])} group addresses written" if b.get('group_writes') else '')),
+         'A gateway that opens a tunnel to whoever asks gives them the KNX bus - lights, blinds, heating, '
+         'and programming its devices. Routine from ETS or a visualization server on the building network; '
+         'from anywhere else, the building is open.'),
 
     Rule('tls_self_signed', 'medium', 'tls', 'TLS self-signed certificate',
          f"{_j('tls', 'issuerdn')} = {_j('tls', 'subject')} AND {_j('tls', 'subject')} != ''",
@@ -775,6 +799,17 @@ RULES = (
          f"{_j('slp', 'response')} IS NOT NULL AND {_j('slp', 'function')} != 'Service Registration'",
          lambda b: _join(b.get('function'), ('-', b.get('status'))),
          'Exposed to the internet, SLP is how scanners find ESXi hosts and amplifiers.'),
+    Rule('knxip_described', 'low', 'knxip', 'KNXnet/IP gateway described itself',
+         f"{_j('knxip', 'device.individual_address')} IS NOT NULL",
+         lambda b: _join((b.get('device') or {}).get('name'), (b.get('device') or {}).get('individual_address'),
+                         ('serial', (b.get('device') or {}).get('serial'))),
+         'A gateway answering a search or description request with its name, KNX address, serial number '
+         'and the services it offers - on the internet, how scanners find building controllers.'),
+    Rule('wsd_probe', 'low', 'wsd', "WS-Discovery port sent something that isn't WS-Discovery",
+         f"{_j('wsd', 'message')} = 'invalid' AND {_j('wsd', 'request_bytes')} IS NOT NULL",
+         lambda b: _join(b.get('payload'), ('-', 'answered' if b.get('answered') else 'no answer')),
+         'How internet scanners look for WS-Discovery reflectors: a few bytes of broken XML that many '
+         'devices answer with a much larger SOAP fault.'),
     Rule('coap_discovery', 'low', 'coap', 'CoAP resources listed',
          f"{_j('coap', 'resources')} IS NOT NULL",
          lambda b: _list(b.get('resources')),
@@ -838,6 +873,26 @@ def _matches(conn, rule, terms, has_fts, group=None, limit=MAX_SCAN):
             continue
         event['id'] = row_id
         yield event, _detail(rule, event)
+
+
+def matching_records(conn, terms, has_fts):
+    """(src_ip, dest_ip, timestamp) of every record a rule matches, each
+    record once however many rules match it (each rule's first MAX_SCAN,
+    as the Findings tab reads them) - for the Traffic Map's Findings tab."""
+    types = {row[0] for row in conn.execute('SELECT DISTINCT event_type FROM events')}
+    seen = set()
+    for rule in RULES:
+        if rule.event_type not in types:
+            continue
+        try:
+            sql, params, alias = _rule_sql(conn, rule, terms, has_fts, ['id', 'src_ip', 'dest_ip', 'timestamp'])
+            rows = conn.execute(f'{sql} ORDER BY {alias}timestamp LIMIT {MAX_SCAN}', params).fetchall()
+        except sqlite3.OperationalError:
+            continue
+        for row_id, src, dst, ts in rows:
+            if row_id not in seen:
+                seen.add(row_id)
+                yield src, dst, ts
 
 
 def query_findings(db_path, q=None, counts_only=False, group=None):

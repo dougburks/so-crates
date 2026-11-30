@@ -2459,6 +2459,8 @@
                 nbns: '#8d6e63',
                 s7comm: '#00897b',
                 ssdp: '#7e57c2',
+                wsd: '#5c6bc0',
+                knxip: '#43a047',
                 telnet: '#ffa726',
                 rsh: '#ff8a65',
                 openvpn: '#5c6bc0',
@@ -2968,7 +2970,10 @@
             // land here when they arrive)
             bumpAggregationFetchGeneration();
 
+            // The three tabs below return before updateSankeyDiagram(),
+            // which is what has the Traffic Map follow the tab
             if (eventType === 'acknowledged') {
+                updateTrafficMap();
                 await buildAcknowledgedAlertsSection();
                 updateFilterBarVisibility();
                 return;
@@ -2977,6 +2982,7 @@
             if (eventType === 'dns_heuristics') {
                 if (sankeyPanel) sankeyPanel.style.display = 'none';
                 if (aggContainer) aggContainer.innerHTML = '';
+                updateTrafficMap();
                 if (sectionEl) await buildDnsHeuristicsSection();
                 updateFilterBarVisibility();
                 return;
@@ -2987,6 +2993,7 @@
             if (eventType === 'findings') {
                 if (sankeyPanel) sankeyPanel.style.display = 'none';
                 if (aggContainer) aggContainer.innerHTML = '';
+                updateTrafficMap();
                 if (sectionEl) await buildFindingsSection();
                 updateFilterBarVisibility();
                 return;
@@ -5396,6 +5403,77 @@
             return html;
         }
 
+        // tshark's KNXnet/IP records (shark_protocols.KNXnetIP): one per
+        // flow - a gateway's description of itself, a tunnel or
+        // device-management connection and the telegrams through it, or a
+        // router's telegrams to the multicast group.
+        function renderKnxipDetails(e) {
+            const k = e.knxip || {};
+            const d = k.device || {};
+            const counts = o => Object.entries(o || {}).map(([name, n]) => `${name} ${n.toLocaleString()}`).join(', ');
+            let html = htmlSection('KNXnet/IP Details', COLORS.EVENT.knxip);
+            html += htmlRowText('Services', counts(k.services));
+            if (k.answered !== undefined) html += htmlRowText('Answered', k.answered ? 'yes' : 'no');
+            html += htmlRowText('Responders', (k.responders || []).join(', '), 'mono');
+            html += htmlRowText('Device Name', d.name);
+            html += htmlRowText('KNX Address', d.individual_address, 'mono');
+            html += htmlRowText('Medium', d.medium);
+            html += htmlRowText('Serial Number', d.serial, 'mono');
+            html += htmlRowText('MAC', d.mac, 'mono');
+            html += htmlRowText('Multicast Address', d.multicast, 'mono');
+            html += htmlRowText('Service Families', (d.families || []).join(', '));
+            html += htmlRowText('Programming Mode', d.programming_mode ? 'on' : '');
+            html += htmlRowText('Connection Type', k.connection_type);
+            html += htmlRowText('Tunnel Layer', k.layer);
+            html += htmlRowText('Status', k.status);
+            html += htmlRowText('Channel', k.channel !== undefined ? String(k.channel) : '');
+            html += htmlRowText('Tunnel Address', k.tunnel_address, 'mono');
+            html += htmlRowText('KNX IP Secure', k.secure ? 'yes (encrypted - not read)' : '');
+            html += htmlRowText('KNX Data Secure', k.data_secure ? 'yes (telegrams encrypted - not read)' : '');
+            html += htmlRowText('Group Writes', Object.entries(k.group_writes || {}).map(([ga, n]) =>
+                `${ga}${k.values?.[ga] !== undefined ? ` = ${k.values[ga]}` : ''}${n > 1 ? ` (${n.toLocaleString()}×)` : ''}`).join(', '), 'mono');
+            html += htmlRowText('Group Reads', counts(k.group_reads), 'mono');
+            html += htmlRow('Management', (k.management || []).map(escapeHtml).join('<br>'), 'mono');
+            html += htmlRowText('KNX Senders', (k.sources || []).join(', '), 'mono');
+            return html;
+        }
+
+        // tshark's WS-Discovery records (shark_protocols.WSDiscovery): one
+        // per Probe or Resolve and its replies - every device's, for a
+        // multicast one - per Hello or Bye, and per message to the port
+        // that isn't WS-Discovery at all (a scanner's probe).
+        function renderWsdDetails(e) {
+            const w = e.wsd || {};
+            const size = n => n !== undefined ? `${n.toLocaleString()} bytes` : '';
+            const lines = items => (items || []).map(escapeHtml).join('<br>');
+            const request = w.answered !== undefined;
+            let html = htmlSection('WS-Discovery Details', COLORS.EVENT.wsd);
+            html += htmlRowText('Message', w.message);
+            html += htmlRowText('Sent As', w.payload, 'mono');
+            html += htmlRowText('Types', (w.types || []).join(' '), 'mono');
+            html += htmlRowText('Scopes', (w.scopes || []).join(' '), 'mono');
+            html += htmlRowText('Endpoint', w.endpoint, 'mono');
+            html += htmlRow('XAddrs', lines(w.xaddrs), 'mono');
+            html += htmlRowText('Metadata Version', w.metadata_version !== undefined ? String(w.metadata_version) : '');
+            html += htmlRowText('Multicast', w.multicast ? 'yes' : '');
+            html += htmlRowText('Request Size', size(w.request_bytes));
+            if (request) html += htmlRowText('Response', w.response || 'no response');
+            html += htmlRowText('Fault', w.fault);
+            html += htmlRowText('Response Time', w.response_time !== undefined ? `${w.response_time} s` : '');
+            html += htmlRowText('Responders', (w.responders || []).join(', '), 'mono');
+            html += htmlRowText('Responses', w.responses > 1 ? w.responses.toLocaleString() : '');
+            html += htmlRowText('Response Size', size(w.response_bytes));
+            if (w.amplification !== undefined) html += htmlRowText('Amplification', `${w.amplification.toLocaleString()}×`);
+            html += htmlRowText('Transmissions', w.transmissions > 1 ? w.transmissions.toLocaleString() : '');
+            html += htmlRowText('Message ID', w.message_id, 'mono');
+            html += htmlRowText('Relates To', w.relates_to, 'mono');
+            for (const m of w.matches || []) {
+                html += htmlRow('Match', [m.responder, m.endpoint, (m.types || []).join(' '), ...(m.xaddrs || [])]
+                    .filter(Boolean).map(escapeHtml).join('<br>'), 'mono');
+            }
+            return html;
+        }
+
         function renderHttpDetails(e) {
             let html = htmlSection('HTTP Details', COLORS.EVENT.http);
             html += htmlRow('Method', `${valueDotSpan(DOT_COLORS.HTTP_METHOD[(e.http?.http_method || '').toUpperCase()])}${escapeHtml(e.http?.http_method || '')}`);
@@ -5770,6 +5848,8 @@
             stun: renderStunDetails,
             coap: renderCoapDetails,
             slp: renderSlpDetails,
+            wsd: renderWsdDetails,
+            knxip: renderKnxipDetails,
             ipmi: renderIpmiDetails,
             l2tp: renderL2tpDetails,
             rip: renderRipDetails,
@@ -8947,6 +9027,8 @@
             stun: 'STUN',
             coap: 'CoAP',
             slp: 'SLP',
+            wsd: 'WS-Discovery',
+            knxip: 'KNXnet/IP',
             ipmi: 'IPMI',
             l2tp: 'L2TP',
             rip: 'RIP',
@@ -9304,6 +9386,21 @@
                 && !document.body.classList.contains('file-analysis');
         }
 
+        // The record type the map shows: the tab's, as the Sankey Diagram
+        // follows it (traffic_map.py) - Findings' is the records its rules
+        // match, DNS Heuristics' the DNS records it's made from, All Events'
+        // every event but the alerts - or none, every flow, for
+        // Acknowledged, for the Flow tab, which is that already, and for
+        // Network Alerts: an analysis opens on it, and the alerts fly over
+        // every type's map anyway.
+        const TRAFFIC_MAP_WHOLE_TABS = new Set(['acknowledged', 'flow', 'alert']);
+        const TRAFFIC_MAP_TAB_TYPES = { dns_heuristics: 'dns' };
+        function trafficMapType() {
+            const section = document.querySelector('.section:not(.section-hidden):not(.agg-section)');
+            const type = section ? section.id.replace('section-', '') : '';
+            return type && !TRAFFIC_MAP_WHOLE_TABS.has(type) ? (TRAFFIC_MAP_TAB_TYPES[type] || type) : null;
+        }
+
         function destroyTrafficMap() {
             if (trafficMap) trafficMap.destroy();
             trafficMap = null;
@@ -9340,8 +9437,13 @@
                 if (panel.innerHTML !== TRAFFIC_MAP_BAR_COLLAPSED) panel.innerHTML = TRAFFIC_MAP_BAR_COLLAPSED;
                 return;
             }
-            const key = currentMd5 + '\n' + buildSearchQuery();
+            const type = trafficMapType();
+            const typeParam = type ? '&type=' + encodeURIComponent(type) : '';
+            const key = currentMd5 + '\n' + buildSearchQuery() + typeParam;
             if (trafficMap && trafficMapDataKey === key) {
+                // what's shown is right - but a fetch for another tab or
+                // search may still be on its way, and must not land over it
+                trafficMapFetchGen++;
                 trafficMap.setHighlighted(trafficMapCountries());
                 return;
             }
@@ -9353,7 +9455,7 @@
             try {
                 [world, data] = await Promise.all([
                     loadTrafficMapWorld(),
-                    fetch(`/api/traffic-map?md5=${encodeURIComponent(currentMd5)}${buildSearchQuery()}&t=${Date.now()}`)
+                    fetch(`/api/traffic-map?md5=${encodeURIComponent(currentMd5)}${buildSearchQuery()}${typeParam}&t=${Date.now()}`)
                         .then(r => { if (!r.ok) throw new Error('traffic map ' + r.status); return r.json(); }),
                 ]);
             } catch (e) {
@@ -9368,7 +9470,7 @@
                 panel.innerHTML = TRAFFIC_MAP_BAR_EXPANDED + '<div class="traffic-map"></div>';
                 trafficMap = createTrafficMap(panel.querySelector('.traffic-map'), world);
             }
-            // a new search of the same capture keeps the replay where it was
+            // a new search or tab of the same capture keeps the replay where it was
             const sameCapture = !!trafficMapDataKey && trafficMapDataKey.split('\n')[0] === currentMd5;
             trafficMapDataKey = key;
             trafficMap.setData(data, trafficMapCountries(), sameCapture);
@@ -9384,8 +9486,9 @@
                     <canvas class="tm-bg"></canvas><canvas class="tm-fx"></canvas>
                     <div class="tm-tooltip" hidden></div>
                     <div class="tm-panel tm-panel-left">
+                        <div class="tm-showing" data-tm="showing" hidden></div>
                         <div class="tm-stats">
-                            <div class="tm-stat"><span data-tm="flows">0</span><small>flows</small></div>
+                            <div class="tm-stat"><span data-tm="flows">0</span><small data-tm="noun">flows</small></div>
                             <div class="tm-stat"><span data-tm="places">0</span><small>countries</small></div>
                             <div class="tm-stat tm-stat-alert"><span data-tm="alerts">0</span><small>alerts</small></div>
                         </div>
@@ -9422,6 +9525,7 @@
             let data = null, binCounts = [], maxTotal = 1, highlighted = new Set();
             let p = 0, playing = false, lastNow = 0, bi = 0, ai = 0;
             let cum = {}, routes = new Map(), alertRoutes = new Map(), flowsSoFar = 0, alertsSoFar = 0;
+            let noun = 'flows';   // what the records under the alerts are (setData)
             let arcs = [], ripples = [], labels = [], feed = [];
             let lastBg = 0, lastPanel = 0, rafId = 0, visible = true, destroyed = false, dragging = false, listStale = true;
 
@@ -9884,7 +9988,8 @@
                 const cc = hitTest(x, y);
                 if (!cc) { tip.hidden = true; fx.style.cursor = ''; return; }
                 const v = cum[cc] || { src: 0, dst: 0, bytes: 0 };
-                tip.innerHTML = `<b>${escapeHtml(ccName(cc))}</b><br>${fmt(v.src)} flows from · ${fmt(v.dst)} to · ${fmtBytes(v.bytes)}` +
+                const tipCounts = `${fmt(v.src)} ${noun} from · ${fmt(v.dst)} to` + (data && data.hasBytes === false ? '' : ` · ${fmtBytes(v.bytes)}`);
+                tip.innerHTML = `<b>${escapeHtml(ccName(cc))}</b><br>${tipCounts}` +
                     `<br><span class="tm-tip-hint">${highlighted.has(cc) ? 'Click to remove its filter' : 'Click to filter to its traffic'}</span>`;
                 tip.hidden = false; fx.style.cursor = 'pointer';
                 tip.style.left = Math.max(4, Math.min(x + 14, W - tip.offsetWidth - 8)) + 'px';
@@ -9937,8 +10042,15 @@
                     for (const b of data.buckets) binCounts[b[0]] += b[3];
                     maxTotal = Math.max(1, ...Object.entries(data.totals).filter(([c]) => c !== 'LAN' && c !== '??').map(([, v]) => v[0]));
                     const note = $('note');
+                    noun = !data.type ? 'flows' : data.type === 'all' ? 'events'
+                        : isConnectionType(data.type) ? 'connections' : 'records';
+                    $('noun').textContent = noun;
+                    // which tab's records these are, when not every flow
+                    $('showing').textContent = !data.type ? '' : 'Showing ' + (data.type === 'all' ? 'All Events' : eventTypeLabel(data.type));
+                    $('showing').hidden = !data.type;
+                    const what = data.type === 'all' ? 'events' : data.type ? eventTypeLabel(data.type) + ' or alerts' : 'flows or alerts';
                     if (!data.flows && !data.alertCount) {
-                        note.textContent = currentSearch.length ? 'No flows or alerts match the current search' : 'No flows or alerts to map';
+                        note.textContent = currentSearch.length ? `No ${what} match the current search` : `No ${what} to map`;
                     } else if (!data.geo) {
                         note.textContent = "IP location data isn't installed, so only local network traffic can be placed - the container image includes it";
                     } else note.textContent = '';
@@ -10086,6 +10198,10 @@
                     return ['Time', 'Protocol', 'Source IP', 'Source Port', 'Dest IP', 'Dest Port', 'Requests', 'Result', 'IPMI Versions', 'Auth Types', 'Privilege', 'Cipher', 'Weaknesses'];
                 case 'slp':
                     return ['Time', 'Protocol', 'Source IP', 'Source Port', 'Dest IP', 'Dest Port', 'Function', 'Service Type', 'Scopes', 'URL', 'Response', 'Status', 'Version'];
+                case 'wsd':
+                    return ['Time', 'Protocol', 'Source IP', 'Source Port', 'Dest IP', 'Dest Port', 'Message', 'Types', 'XAddrs', 'Responders', 'Answered', 'Req Bytes', 'Amplification'];
+                case 'knxip':
+                    return ['Time', 'Protocol', 'Source IP', 'Source Port', 'Dest IP', 'Dest Port', 'Services', 'Device Name', 'KNX Address', 'Status', 'Group Writes', 'Management', 'Answered'];
                 case 'stun':
                     return ['Time', 'Protocol', 'Source IP', 'Source Port', 'Dest IP', 'Dest Port', 'Method', 'Result', 'Requests', 'Mapped Address', 'Relayed Address', 'Software', 'User'];
                 case 'radius':
@@ -10681,6 +10797,8 @@
                 case 'stun':
                 case 'coap':
                 case 'slp':
+                case 'wsd':
+                case 'knxip':
                 case 'ipmi':
                 case 'l2tp':
                 case 'rip':
@@ -13360,7 +13478,7 @@
                 case 'VLAN': return e.lldp?.vlan !== undefined ? String(e.lldp.vlan) : '';
                 case 'Native VLAN': return e.cdp?.native_vlan !== undefined ? String(e.cdp.native_vlan) : '';
                 // Windows Browser: a host's announcements, elections...
-                case 'Message': return e.browser?.message || e.dhcpv6?.message || e.syslog?.message || e.radius?.message || '';
+                case 'Message': return e.browser?.message || e.dhcpv6?.message || e.syslog?.message || e.radius?.message || e.wsd?.message || '';
                 // Syslog: a message's
                 case 'Facility': return e.syslog?.facility || '';
                 case 'Program': return e.syslog?.program || e.rpc?.program || e.tns?.program || e.tns?.client_program || '';
@@ -13457,9 +13575,24 @@
                     return e.bacnet_device?.device !== undefined ? String(e.bacnet_device.device) : '';
                 }
                 case 'Keys': return ((e.memcache || e.redis || e.zabbix)?.keys || []).join(', ');
-                case 'Req Bytes': return e.memcache ? String(e.memcache.request_bytes || 0) : '';
+                case 'Req Bytes': return e.memcache ? String(e.memcache.request_bytes || 0) : (e.wsd?.request_bytes !== undefined ? String(e.wsd.request_bytes) : '');
                 case 'Resp Bytes': return e.memcache ? String(e.memcache.response_bytes || 0) : '';
-                case 'Amplification': return e.memcache?.amplification !== undefined ? String(e.memcache.amplification) : '';
+                case 'Amplification': {
+                    const r = e.memcache || e.wsd;
+                    return r?.amplification !== undefined ? String(r.amplification) : '';
+                }
+                // WS-Discovery: what a Probe asked for or a device announced,
+                // its service addresses, and who answered
+                case 'Types': return (e.wsd?.types || []).join(', ');
+                case 'XAddrs': return (e.wsd?.xaddrs || []).join(', ');
+                case 'Responders': return (e.wsd?.responders || []).join(', ');
+                // KNXnet/IP: a flow's services, the gateway's description of
+                // itself, the group addresses written and the programming sent
+                case 'Services': return Object.keys(e.knxip?.services || {}).join(', ');
+                case 'Device Name': return e.knxip?.device?.name || '';
+                case 'KNX Address': return e.knxip?.device?.individual_address || e.knxip?.tunnel_address || '';
+                case 'Group Writes': return Object.keys(e.knxip?.group_writes || {}).join(', ');
+                case 'Management': return (e.knxip?.management || []).join(', ');
                 case 'Verb': return (e.tns_statement || e.mysql_statement || e.mssql_statement)?.verb || '';
                 case 'Statement': return ((e.tns_statement || e.mysql_statement || e.mssql_statement)?.statement || e.redis_command?.command || '').slice(0, 200);
                 case 'Encryption': return e.mssql?.encryption || '';
@@ -13479,6 +13612,7 @@
                     if (e.event_type === 'pop3') return e.pop3?.response?.status || '';
                     if (e.socks) return e.socks.status || '';
                     if (e.slp) return e.slp.status || '';
+                    if (e.knxip) return e.knxip.status || '';
                     return String(e.http?.status || '');
                 }
                 case 'User-Agent': return (e.http?.http_user_agent || '').slice(0, CONFIG.USER_AGENT_MAX_LENGTH);
@@ -13756,6 +13890,8 @@
                 case 'Event': return e.anomaly?.event || '';
                 case 'Layer': return e.anomaly?.layer || '';
                 case 'Answered': {
+                    const asked = e.wsd || e.knxip;
+                    if (asked) return asked.answered === undefined ? '' : (asked.answered ? 'yes' : 'no');
                     const r = e.mongodb || e.memcache || e.fins || e.hart_ip || e.raknet || e.ecat || e.redis || e.zabbix;
                     return r ? (r.answered ? 'yes' : 'no') : e.shark?.answered || '';
                 }
@@ -14763,7 +14899,15 @@
                 if (win.closed) return;
                 let app = null;
                 try {
-                    if (win.document.body && win.document.body.classList.contains('loaded')) app = win.app;
+                    // CyberChef marks its body 'loaded' for only a second,
+                    // then removes the class with its loading screen
+                    // (#loader-wrapper) - so a fetch that took longer than
+                    // that finds it ready only by the screen being gone. (A
+                    // pop-up's first, blank page has no app at all.)
+                    const doc = win.document;
+                    if (doc.body && (doc.body.classList.contains('loaded') || !doc.getElementById('loader-wrapper'))) {
+                        app = win.app;
+                    }
                 } catch (e) { /* still navigating - try again */ }
                 if (app && app.manager && app.manager.input) {
                     // CyberChef's "update the URL" option rewrites the tab's
@@ -16166,7 +16310,10 @@
             
             // Remember this URL for future resets
             lastSampleUrl = url;
-            
+            // Give up the field's focus, or the hotkeys ('>', '?', arrow
+            // keys) keep typing into it while the analysis loads and after.
+            urlInput.blur();
+
             showLoading('Downloading file... (0s)');
             const downloadStart = Date.now();
             let downloadInterval = setInterval(() => {

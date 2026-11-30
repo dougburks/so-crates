@@ -699,8 +699,9 @@ def write_opcua_pcap(path):
 # A SCADA client (CLIENT:49152) and a relay (MMS_SERVER:102). The OSI
 # connection (COTP connect, session connect carrying the presentation and
 # ACSE association with MMS initiate, and its accept) is a real ICCP
-# client's and server's, from ITI's IEC 61850 samples - tshark decodes MMS
-# only after seeing which presentation context carries it. Then: a read of
+# client's and server's, from ITI's IEC 61850 samples - it names the
+# presentation context that carries MMS (mms_packets_mid_association
+# leaves it out, as a capture that starts later would). Then: a read of
 # IED1LD0/LLN0$ST$Mod$stVal (1), Identify (Fixture Vendor, Fixture Relay,
 # 1.2), a write to XCBR1$CO$Pos$Oper (an operate, success), a write to
 # XCBR1$CO$Pos$SBOw (a select, refused object-access-denied), a stop of
@@ -777,6 +778,13 @@ def mms_packets():
 
 def write_mms_pcap(path):
     write_pcap(path, mms_packets())
+
+
+def mms_packets_mid_association():
+    """The same MMS connection captured from after its association
+    opened: no TCP handshake, COTP connect or association - just the MMS
+    exchanges and the close."""
+    return mms_packets()[7:]
 
 
 # ---------------------------------------------------------------- GOOSE
@@ -1282,6 +1290,196 @@ def memcache_packets():
 
 def write_memcache_pcap(path):
     write_pcap(path, memcache_packets())
+
+
+# ---------------------------------------------------------------- WS-Discovery
+#
+# Shaped on Windows', printers' and ONVIF cameras' WS-Discovery and an
+# internet scanner's probes. CLIENT:53273 multicasts a Probe for devices,
+# twice (SOAP over UDP repeats it); WSD_PRINTER answers twice, WSD_CAMERA
+# once - each straight back to CLIENT. CLIENT:53274 asks to Resolve an
+# endpoint nobody answers for. WSD_PRINTER says Hello (twice), WSD_CAMERA
+# Bye, and WSD_CAMERA sends CLIENT:53000 ProbeMatches for a probe from
+# before the capture. WSD_SCANNER sends WSD_PRINTER broken XML, which it
+# answers with a SOAP fault; a Probe straight to WSD_CAMERA, which answers
+# it; and WSD_QUIET an ONVIF command and a Probe with a DTD, neither
+# answered.
+
+WSD_PRINTER, WSD_CAMERA, WSD_QUIET, WSD_SCANNER = '10.1.0.120', '10.1.0.121', '10.1.0.122', '198.51.100.66'
+WSD_GROUP = '239.255.255.250'
+_WSD_NS = ('xmlns:soap="http://www.w3.org/2003/05/soap-envelope" '
+           'xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing" '
+           'xmlns:wsd="http://schemas.xmlsoap.org/ws/2005/04/discovery" '
+           'xmlns:wsdp="http://schemas.xmlsoap.org/ws/2006/02/devprof"')
+_WSD_ACTION = 'http://schemas.xmlsoap.org/ws/2005/04/discovery/'
+
+
+def _wsd(action, message_id, body, relates_to=None, extra_ns=''):
+    relates = f'<wsa:RelatesTo>{relates_to}</wsa:RelatesTo>' if relates_to else ''
+    action = action if action.startswith('http') else _WSD_ACTION + action
+    return (f'<?xml version="1.0" encoding="utf-8"?><soap:Envelope {_WSD_NS}{extra_ns}><soap:Header>'
+            f'<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To><wsa:Action>{action}</wsa:Action>'
+            f'<wsa:MessageID>{message_id}</wsa:MessageID>{relates}</soap:Header><soap:Body>{body}</soap:Body>'
+            '</soap:Envelope>').encode()
+
+
+def _wsd_device(endpoint, types, xaddrs, scopes=''):
+    scopes = f'<wsd:Scopes>{scopes}</wsd:Scopes>' if scopes else ''
+    return (f'<wsa:EndpointReference><wsa:Address>{endpoint}</wsa:Address></wsa:EndpointReference>'
+            f'<wsd:Types>{types}</wsd:Types>{scopes}<wsd:XAddrs>{xaddrs}</wsd:XAddrs>'
+            '<wsd:MetadataVersion>3</wsd:MetadataVersion>')
+
+
+WSD_PROBE_ID = 'urn:uuid:09e170df-0e84-4b40-b806-adffcc61d3a8'
+WSD_PRINTER_ID = 'urn:uuid:e762ae39-f18a-00e7-ba68-e9ffd915458c'
+WSD_CAMERA_ID = 'urn:uuid:5a0bd2c4-8f11-4c1a-9e57-2bb1c0ffee01'
+
+
+def wsd_packets():
+    printer = _wsd_device(WSD_PRINTER_ID, 'wsdp:Device wprt:PrintDeviceType',
+                          f'http://{WSD_PRINTER}:5357/{WSD_PRINTER_ID[9:]}/')
+    printer_ns = ' xmlns:wprt="http://schemas.microsoft.com/windows/2006/08/wdp/print"'
+    camera = _wsd_device(WSD_CAMERA_ID, 'dn:NetworkVideoTransmitter',
+                         f'http://{WSD_CAMERA}/onvif/device_service',
+                         'onvif://www.onvif.org/type/video_encoder onvif://www.onvif.org/name/Lobby')
+    camera_ns = ' xmlns:dn="http://www.onvif.org/ver10/network/wsdl"'
+    probe = _wsd('Probe', WSD_PROBE_ID, '<wsd:Probe><wsd:Types>wsdp:Device</wsd:Types></wsd:Probe>')
+    printer_match = _wsd('ProbeMatches', 'urn:uuid:3e6b1e35-297a-4af0-8f57-45e8d1ca5e84',
+                         f'<wsd:ProbeMatches><wsd:ProbeMatch>{printer}</wsd:ProbeMatch></wsd:ProbeMatches>',
+                         WSD_PROBE_ID, printer_ns)
+    camera_match = _wsd('ProbeMatches', 'urn:uuid:7c1f0a2e-0000-4000-8000-000000000001',
+                        f'<wsd:ProbeMatches><wsd:ProbeMatch>{camera}</wsd:ProbeMatch></wsd:ProbeMatches>',
+                        WSD_PROBE_ID, camera_ns)
+    resolve = _wsd('Resolve', 'urn:uuid:3d75d555-3015-4048-9973-130e6d70835f',
+                   '<wsd:Resolve><wsa:EndpointReference><wsa:Address>uuid:4509a320-0048-00f7-00f3-0025074f4777'
+                   '</wsa:Address></wsa:EndpointReference></wsd:Resolve>')
+    hello = _wsd('Hello', 'urn:uuid:260695e4-8be1-40b0-925d-23245e80baca', f'<wsd:Hello>{printer}</wsd:Hello>',
+                 extra_ns=printer_ns)
+    bye = _wsd('Bye', 'urn:uuid:44a1c5b0-0000-4000-8000-000000000002',
+               f'<wsd:Bye><wsa:EndpointReference><wsa:Address>{WSD_CAMERA_ID}</wsa:Address>'
+               '</wsa:EndpointReference></wsd:Bye>')
+    stale_match = _wsd('ProbeMatches', 'urn:uuid:7c1f0a2e-0000-4000-8000-000000000003',
+                       f'<wsd:ProbeMatches><wsd:ProbeMatch>{camera}</wsd:ProbeMatch></wsd:ProbeMatches>',
+                       'urn:uuid:00000000-0000-4000-8000-0000000000ff', camera_ns)
+    fault = (b'<?xml version="1.0" encoding="UTF-8"?><SOAP-ENV:Envelope '
+             b'xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope"><SOAP-ENV:Body><SOAP-ENV:Fault>'
+             b'<SOAP-ENV:Code><SOAP-ENV:Value>SOAP-ENV:Sender</SOAP-ENV:Value></SOAP-ENV:Code><SOAP-ENV:Reason>'
+             b'<SOAP-ENV:Text xml:lang="en">Validation constraint violation: tag name or namespace mismatch in '
+             b'element &lt;:&gt;</SOAP-ENV:Text></SOAP-ENV:Reason></SOAP-ENV:Fault></SOAP-ENV:Body>'
+             b'</SOAP-ENV:Envelope>')
+    direct_probe = _wsd('Probe', 'urn:uuid:21cfb295-30f2-4150-8953-1c823f392109',
+                        '<wsd:Probe><wsd:Types>wsdp:Device</wsd:Types></wsd:Probe>')
+    direct_match = _wsd('ProbeMatches', 'urn:uuid:7c1f0a2e-0000-4000-8000-000000000004',
+                        f'<wsd:ProbeMatches><wsd:ProbeMatch>{camera}</wsd:ProbeMatch></wsd:ProbeMatches>',
+                        'urn:uuid:21cfb295-30f2-4150-8953-1c823f392109', camera_ns)
+    dtd = (b'<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;">]>'
+           b'<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body>&lol2;</soap:Body>'
+           b'</soap:Envelope>')
+    udp = [(CLIENT, WSD_GROUP, 53273, 3702, probe), (CLIENT, WSD_GROUP, 53273, 3702, probe),
+           (WSD_PRINTER, CLIENT, 3702, 53273, printer_match), (WSD_PRINTER, CLIENT, 3702, 53273, printer_match),
+           (WSD_CAMERA, CLIENT, 3702, 53273, camera_match),
+           (CLIENT, WSD_GROUP, 53274, 3702, resolve),
+           (WSD_PRINTER, WSD_GROUP, 3702, 3702, hello), (WSD_PRINTER, WSD_GROUP, 3702, 3702, hello),
+           (WSD_CAMERA, WSD_GROUP, 3702, 3702, bye),
+           (WSD_CAMERA, CLIENT, 3702, 53000, stale_match),
+           (WSD_SCANNER, WSD_PRINTER, 40961, 3702, b'<:>'), (WSD_PRINTER, WSD_SCANNER, 3702, 40961, fault),
+           (WSD_SCANNER, WSD_CAMERA, 40962, 3702, direct_probe), (WSD_CAMERA, WSD_SCANNER, 3702, 40962, direct_match),
+           (WSD_SCANNER, WSD_QUIET, 40963, 3702, b'<tds:GetDeviceInformation />'),
+           (WSD_SCANNER, WSD_QUIET, 40964, 3702, dtd)]
+    return [_udp_packet(*p) for p in udp]
+
+
+def write_wsd_pcap(path):
+    write_pcap(path, wsd_packets())
+
+
+# ---------------------------------------------------------------- KNXnet/IP
+#
+# KNX_GATEWAY is an IP interface, 1.1.250 on the bus. KNX_SCANNER asks it
+# to describe itself (it does), then opens a tunnel without NAT details
+# (accepted on channel 7, tunnel address 1.1.250) and through it writes
+# group addresses 1/2/3 (on) and 2/1/10 (a 2-byte setpoint), reads 1/2/4,
+# writes a new individual address, master-resets device 1.1.5 and writes
+# its memory, and disconnects; a second tunnel is refused (no more
+# connections). CLIENT:3671 multicasts a search, which KNX_GATEWAY answers
+# straight back; CLIENT:50001 opens a device-management connection and
+# writes a property. KNX_ROUTER routes a telegram from 1.1.20 writing 0/0/1
+# and one reading 0/0/2 to the multicast group, and KNX_SECURE_ROUTER sends
+# KNX IP Secure (a real Secure Wrapper, from Wireshark's samples).
+
+KNX_GATEWAY, KNX_ROUTER, KNX_SECURE_ROUTER, KNX_SCANNER = '10.1.0.130', '10.1.0.131', '10.1.0.132', '198.51.100.70'
+KNX_GROUP = '224.0.23.12'
+
+
+def _knxip(service, body):
+    return struct.pack('!BBHH', 6, 0x10, service, 6 + len(body)) + body
+
+
+def _knx_hpai(ip='0.0.0.0', port=0):
+    return struct.pack('!BB4sH', 8, 1, socket.inet_aton(ip), port)
+
+
+def _knx_address(text):
+    if '/' in text:
+        main, middle, sub = (int(x) for x in text.split('/'))
+        return (main << 11) | (middle << 8) | sub
+    area, line, device = (int(x) for x in text.split('.'))
+    return (area << 12) | (line << 8) | device
+
+
+def _cemi_data(source, destination, tpdu, code=0x11):
+    group = '/' in destination
+    return struct.pack('!BBBBHHB', code, 0, 0xbc, 0xe0 if group else 0x60, _knx_address(source),
+                       _knx_address(destination), len(tpdu) - 1) + tpdu
+
+
+def _knx_device_dib(name):
+    return (struct.pack('!BBBBHH', 0x36, 0x01, 0x02, 0x00, _knx_address('1.1.250'), 0)
+            + bytes.fromhex('00c5010203ff') + socket.inet_aton(KNX_GROUP) + bytes.fromhex('00c501aa0b0c')
+            + name.encode().ljust(30, b'\0') + bytes.fromhex('0a020202030204020502'))
+
+
+def knxip_packets():
+    dibs = _knx_device_dib('Office IP Interface')
+    tunnel = lambda seq, cemi: _knxip(0x0420, bytes([4, 7, seq, 0]) + cemi)    # noqa: E731
+    telegrams = [
+        _cemi_data('1.1.250', '1/2/3', b'\x00\x81'),
+        _cemi_data('1.1.250', '2/1/10', b'\x00\x80\x0c\x1a'),
+        _cemi_data('1.1.250', '1/2/4', b'\x00\x00'),
+        _cemi_data('1.1.250', '0/0/0', b'\x00\xc0\x11\x05'),
+        _cemi_data('1.1.250', '1.1.5', b'\x03\x81\x01\x00'),
+        _cemi_data('1.1.250', '1.1.5', b'\x42\x82\x01\x04\xaa\xbb'),
+    ]
+    scanner = [(True, _knxip(0x0203, _knx_hpai(KNX_SCANNER, 3672))), (False, _knxip(0x0204, dibs))]
+    tunnel_flow = [(True, _knxip(0x0205, _knx_hpai() + _knx_hpai() + b'\x04\x04\x02\x00')),
+                   (False, _knxip(0x0206, b'\x07\x00' + _knx_hpai(KNX_GATEWAY, 3671) + b'\x04\x04\x11\xfa'))]
+    for seq, telegram in enumerate(telegrams):
+        tunnel_flow += [(True, tunnel(seq, telegram)), (False, _knxip(0x0421, bytes([4, 7, seq, 0])))]
+    tunnel_flow += [(True, _knxip(0x0209, b'\x07\x00' + _knx_hpai())), (False, _knxip(0x020a, b'\x07\x00'))]
+    refused = [(True, _knxip(0x0205, _knx_hpai() + _knx_hpai() + b'\x04\x04\x02\x00')),
+               (False, _knxip(0x0206, b'\x00\x24'))]
+    management = [(True, _knxip(0x0205, _knx_hpai(CLIENT, 50001) + _knx_hpai(CLIENT, 50001) + b'\x02\x03')),
+                  (False, _knxip(0x0206, b'\x08\x00' + _knx_hpai(KNX_GATEWAY, 3671) + b'\x02\x03')),
+                  (True, _knxip(0x0310, bytes([4, 8, 0, 0]) + bytes.fromhex('f6000b0134100100'))),
+                  (False, _knxip(0x0311, bytes([4, 8, 0, 0])))]
+    secure = bytes.fromhex('0610095000370000000107966f52ffffffffffff00036489b353e7a31fb72d51d5051e5c1c9fa12b510f'
+                           '2ece96b3a7c8badfb5df79483b')
+    udp = [(src, dst, sport, dport, payload) for flow in (
+        [(KNX_SCANNER, KNX_GATEWAY, 3672, 3671, p) if c else (KNX_GATEWAY, KNX_SCANNER, 3671, 3672, p) for c, p in scanner],
+        [(KNX_SCANNER, KNX_GATEWAY, 40000, 3671, p) if c else (KNX_GATEWAY, KNX_SCANNER, 3671, 40000, p)
+         for c, p in tunnel_flow],
+        [(KNX_SCANNER, KNX_GATEWAY, 40001, 3671, p) if c else (KNX_GATEWAY, KNX_SCANNER, 3671, 40001, p) for c, p in refused],
+        [(CLIENT, KNX_GROUP, 3671, 3671, _knxip(0x0201, _knx_hpai(CLIENT, 3671))),
+         (KNX_GATEWAY, CLIENT, 3671, 3671, _knxip(0x0202, _knx_hpai(KNX_GATEWAY, 3671) + dibs))],
+        [(CLIENT, KNX_GATEWAY, 50001, 3671, p) if c else (KNX_GATEWAY, CLIENT, 3671, 50001, p) for c, p in management],
+        [(KNX_ROUTER, KNX_GROUP, 3671, 3671, _knxip(0x0530, _cemi_data('1.1.20', '0/0/1', b'\x00\x80', 0x29))),
+         (KNX_ROUTER, KNX_GROUP, 3671, 3671, _knxip(0x0530, _cemi_data('1.1.20', '0/0/2', b'\x00\x00', 0x29)))],
+        [(KNX_SECURE_ROUTER, KNX_GROUP, 3671, 3671, secure)]) for (src, dst, sport, dport, payload) in flow]
+    return [_udp_packet(*p) for p in udp]
+
+
+def write_knxip_pcap(path):
+    write_pcap(path, knxip_packets())
 
 
 # ---------------------------------------------------------------- Microsoft SQL Server (TDS)

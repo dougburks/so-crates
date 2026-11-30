@@ -2888,6 +2888,32 @@ class TestThemeAndMenu(unittest.TestCase):
         self.assertEqual(result['previewTheme'], result['realTheme'],
                          "the '>' hotkey must keep the preview iframe in sync with the real theme while the modal is open")
 
+    def test_theme_hotkey_works_after_starting_from_url(self):
+        """Starting an analysis from the URL field must give up its focus,
+        or '>' types into the field instead of changing the theme."""
+        from tests.jsdom_helper import js_statements
+        result = js_statements('''
+            setTheme('dark');
+            var input = document.createElement('input');
+            input.type = 'text';
+            input.id = 'pcapUrl';
+            input.value = 'https://example.com/a.pcap';
+            document.body.appendChild(input);
+            input.focus();
+            var focusedBefore = document.activeElement === input;
+            window.fetch = function() { return new Promise(function() {}); };
+            loadFromUrl();
+            document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: '>', bubbles: true }));
+            window.__jsdom_result = {
+                focusedBefore: focusedBefore,
+                focusedAfter: document.activeElement === input,
+                theme: document.documentElement.getAttribute('data-theme')
+            };
+        ''')
+        self.assertTrue(result['focusedBefore'])
+        self.assertFalse(result['focusedAfter'], 'loadFromUrl must blur the URL field')
+        self.assertEqual(result['theme'], 'monokai', "'>' must change the theme once the analysis has started")
+
     def test_escape_closes_themes_modal(self):
         from tests.jsdom_helper import js_statements
         result = js_statements('''
@@ -8172,7 +8198,8 @@ class TestSendToCyberChef(unittest.TestCase):
         var fakeWin = {
             closed: false,
             close: function() { this.closed = true; calls.closed = true; },
-            document: { body: { classList: { contains: function(c) { return c === 'loaded'; } } } },
+            document: { body: { classList: { contains: function(c) { return c === 'loaded'; } } },
+                        getElementById: function(id) { return id === 'loader-wrapper' ? {} : null; } },
             File: window.File,
             app: {
                 options: { updateUrl: true },
@@ -8448,6 +8475,28 @@ class TestSendToCyberChef(unittest.TestCase):
         ''')
         self.assertEqual(len(result['toasts']), 1)
         self.assertIn('did not finish loading', result['toasts'][0])
+
+
+    def test_ready_once_the_loading_screen_is_gone(self):
+        """CyberChef keeps its 'loaded' class for a second only, then
+        removes it with its loading screen: data that took longer to
+        fetch must still be delivered - and not before CyberChef loaded."""
+        from tests.jsdom_helper import js_statements
+        result = js_statements(self.FAKE_WIN + self._stub_fetch() + '''
+            fakeWin.document.body.classList.contains = function() { return false; };
+            var wrapper = {};
+            fakeWin.document.getElementById = function(id) { return id === 'loader-wrapper' ? wrapper : null; };
+            currentMd5 = 'abc';
+            sendExtractedFileToCyberChef('a'.repeat(64), 'x.bin');
+            await new Promise(function(r) { setTimeout(r, 450); });
+            var whileLoading = !!calls.files;
+            wrapper = null;   // loaded, and its class already gone
+            await new Promise(function(r) { setTimeout(r, 450); });
+            window.__jsdom_result = { whileLoading: whileLoading, delivered: !!calls.files, toasts: toasts };
+        ''')
+        self.assertFalse(result['whileLoading'], 'nothing is handed over while the loading screen is up')
+        self.assertTrue(result['delivered'])
+        self.assertEqual(result['toasts'], [])
 
 
 class TestCyberChefThemeSync(unittest.TestCase):
@@ -23215,6 +23264,16 @@ class TestTsharkUI(unittest.TestCase):
                                               'service_type': 'service:VMwareInfrastructure', 'scopes': 'DEFAULT',
                                               'response': 'Service Reply', 'status': 'OK',
                                               'urls': ['service:VMwareInfrastructure://esx01.example.org']}},
+        'wsd': {'event_type': 'wsd', 'wsd': {'message': 'invalid', 'payload': '<:>', 'request_bytes': 3,
+                                              'response': 'Fault', 'responders': ['10.1.0.120'], 'answered': True,
+                                              'response_bytes': 441, 'amplification': 147.0,
+                                              'types': ['wsdp:Device', 'wprt:PrintDeviceType'],
+                                              'xaddrs': ['http://10.1.0.120:5357/x/']}},
+        'knxip': {'event_type': 'knxip', 'knxip': {'services': {'Connect Request': 1, 'Tunnelling Request': 2},
+                                                  'status': 'accepted', 'tunnel_address': '1.1.250', 'answered': True,
+                                                  'device': {'name': 'Office IP Interface'},
+                                                  'group_writes': {'1/2/3': 1, '2/1/10': 1},
+                                                  'management': ['Master_Reset 1.1.5', 'Memory_Write 1.1.5']}},
         'stun': {'event_type': 'stun', 'stun': {'method': 'Allocate', 'result': 'success', 'requests': 2, 'successes': 1,
                                                 'errors': 1, 'error_codes': ['401 Unauthorized'],
                                                 'mapped_addresses': ['203.0.113.50:40002'],
@@ -23383,6 +23442,9 @@ class TestTsharkUI(unittest.TestCase):
                  'anonymous login, no authentication offered'],
         'slp': ['Service Request', 'service:VMwareInfrastructure', 'DEFAULT',
                 'service:VMwareInfrastructure://esx01.example.org', 'Service Reply', 'OK', '2'],
+        'wsd': ['invalid', 'wsdp:Device, wprt:PrintDeviceType', 'http://10.1.0.120:5357/x/', '10.1.0.120', 'yes', '3', '147'],
+        'knxip': ['Connect Request, Tunnelling Request', 'Office IP Interface', '1.1.250', 'accepted', '1/2/3, 2/1/10',
+                  'Master_Reset 1.1.5, Memory_Write 1.1.5', 'yes'],
         'stun': ['Allocate', 'success', '2', '203.0.113.50:40002', '192.0.2.30:50000', 'fixture-client 1.0', 'turnuser'],
         'radius': ['Access-Request', 'alice', 'AA-BB-CC-DD-EE-01', 'wlc-1', 'accepted', 'EAP-PEAP', 'Welcome, alice'],
         'socks': ['5', 'connect', 'files.example.net', '80', 'succeeded', 'proxyuser', 'http'],
@@ -23506,7 +23568,7 @@ class TestTsharkUI(unittest.TestCase):
         import db
         from tests.jsdom_helper import js_statements
         cols = js_statements("""window.__jsdom_result = Object.fromEntries(
-            ['llmnr', 'nbns', 's7comm', 'ssdp', 'telnet', 'iec104', 'iec104_point', 'bacnet', 'bacnet_property', 'bacnet_device', 'opcua', 'opcua_action', 'mms', 'mms_action', 'pn_dcp', 'pn_device', 'mongodb', 'mongodb_action', 'rsh', 'openvpn', 'wireguard', 'tns', 'tns_statement', 'memcache', 'fins', 'fins_action', 'hart_ip', 'hart_ip_action', 'raknet', 'tacacs', 'synphasor', 'ecat', 'mysql', 'mysql_statement', 'mssql', 'mssql_statement', 'redis', 'redis_command', 'zabbix', 'irc', 'goose', 'browser', 'lldp', 'cdp', 'dhcpv6', 'syslog', 'dtls', 'tls_failure', 'rpc', 'socks', 'radius', 'stun', 'coap', 'slp', 'ipmi', 'l2tp', 'rip', 'tunnel', 'xdmcp'].map(t => [t, getColumnsForType(t).slice(6)]));""")
+            ['llmnr', 'nbns', 's7comm', 'ssdp', 'telnet', 'iec104', 'iec104_point', 'bacnet', 'bacnet_property', 'bacnet_device', 'opcua', 'opcua_action', 'mms', 'mms_action', 'pn_dcp', 'pn_device', 'mongodb', 'mongodb_action', 'rsh', 'openvpn', 'wireguard', 'tns', 'tns_statement', 'memcache', 'fins', 'fins_action', 'hart_ip', 'hart_ip_action', 'raknet', 'tacacs', 'synphasor', 'ecat', 'mysql', 'mysql_statement', 'mssql', 'mssql_statement', 'redis', 'redis_command', 'zabbix', 'irc', 'goose', 'browser', 'lldp', 'cdp', 'dhcpv6', 'syslog', 'dtls', 'tls_failure', 'rpc', 'socks', 'radius', 'stun', 'coap', 'slp', 'wsd', 'knxip', 'ipmi', 'l2tp', 'rip', 'tunnel', 'xdmcp'].map(t => [t, getColumnsForType(t).slice(6)]));""")
         for t, columns in cols.items():
             self.assertEqual(list(db.AGGREGATION_JSON_PATHS[t]), columns, t)
 
@@ -23627,6 +23689,132 @@ class TestTrafficMap(unittest.TestCase):
         self.assertEqual(result['log'], 'none')
         self.assertEqual(result['email'], 'none')
         self.assertEqual(result['fetches'], [], 'nothing is fetched until the map is opened')
+
+    def test_follows_the_tab_shown(self):
+        """The map asks for the shown tab's type, as the Sankey Diagram
+        does - DNS Heuristics' being DNS - but not for Acknowledged, Flow,
+        which is the whole map already, or Network Alerts, which an
+        analysis opens on (alerts fly over every map)."""
+        from tests.jsdom_helper import js_statements
+        result = js_statements(self.STUBS + r"""
+            var fetches = [];
+            window.fetch = function(url) {
+                fetches.push(url);
+                return url.startsWith('/api/traffic-map') ? new Promise(() => {}) : Promise.resolve({ ok: true, json: () => ({}) });
+            };
+            loadTrafficMapWorld = () => Promise.resolve(world);
+            currentMd5 = 'a'.repeat(32);
+            trafficMapMode = true;
+            var types = {};
+            for (var tab of ['dns', 'alert', 'conn_openvpn', 'all', 'findings', 'dns_heuristics', 'acknowledged', 'flow']) {
+                document.querySelectorAll('.section').forEach(s => s.remove());
+                var section = document.createElement('div');
+                section.className = 'section';
+                section.id = 'section-' + tab;
+                document.body.appendChild(section);
+                fetches = [];
+                destroyTrafficMap();
+                updateTrafficMap();   // its fetch goes out before its first await
+                var m = /[?&]type=([^&]*)/.exec(fetches.find(u => u.startsWith('/api/traffic-map')) || '');
+                types[tab] = m ? decodeURIComponent(m[1]) : null;
+            }
+            window.__jsdom_result = types;
+        """)
+        self.assertEqual(result, {'dns': 'dns', 'alert': None, 'conn_openvpn': 'conn_openvpn', 'all': 'all',
+                                  'findings': 'findings', 'dns_heuristics': 'dns', 'acknowledged': None,
+                                  'flow': None})
+
+    def test_tabs_that_skip_the_sankey_still_update_the_map(self):
+        """Findings, DNS Heuristics and Acknowledged return from
+        loadTabData() before updateSankeyDiagram(), which updates the map
+        for every other tab - so each must update it itself."""
+        from tests.jsdom_helper import js_statements
+        result = js_statements(self.STUBS + r"""
+            var calls = [];
+            updateTrafficMap = function() { calls.push(trafficMapType()); };
+            buildFindingsSection = buildDnsHeuristicsSection = buildAcknowledgedAlertsSection = async function() {};
+            updateSankeyDiagram = async function() {};
+            for (var tab of ['findings', 'dns_heuristics', 'acknowledged']) {
+                document.querySelectorAll('.section').forEach(s => s.remove());
+                var section = document.createElement('div');
+                section.className = 'section';
+                section.id = 'section-' + tab;
+                document.body.appendChild(section);
+                await loadTabData(tab);
+            }
+            window.__jsdom_result = calls;
+        """)
+        self.assertEqual(result, ['findings', 'dns', None])
+
+    def test_a_fetch_for_a_tab_left_doesnt_land(self):
+        """DNS clicked, then back to a tab whose data is already shown
+        before DNS's arrives: the DNS data must not replace it."""
+        from tests.jsdom_helper import js_statements
+        result = js_statements(self.STUBS + r"""
+            var pending = [];
+            window.fetch = function(url) {
+                return new Promise(function(resolve) {
+                    pending.push(() => resolve({ ok: true, json: () => Object.assign({}, mapData,
+                        { type: (/[?&]type=([^&]*)/.exec(url) || [])[1] || null }) }));
+                });
+            };
+            loadTrafficMapWorld = () => Promise.resolve(world);
+            currentMd5 = 'a'.repeat(32);
+            trafficMapMode = true;
+            function show(tab) {
+                document.querySelectorAll('.section').forEach(s => s.remove());
+                var section = document.createElement('div');
+                section.className = 'section';
+                section.id = 'section-' + tab;
+                document.body.appendChild(section);
+            }
+            show('flow');
+            var first = updateTrafficMap();
+            pending.shift()();
+            await first;
+            show('dns');
+            var dns = updateTrafficMap();
+            show('flow');
+            await updateTrafficMap();
+            pending.shift()();
+            await dns;
+            window.__jsdom_result = {
+                showing: document.querySelector('[data-tm="showing"]').hidden ? null : document.querySelector('[data-tm="showing"]').textContent,
+                noun: document.querySelector('[data-tm="noun"]').textContent
+            };
+            destroyTrafficMap();
+        """, with_d3=True)
+        self.assertEqual(result, {'showing': None, 'noun': 'flows'})
+
+    def test_labels_for_a_record_type(self):
+        from tests.jsdom_helper import js_statements
+        result = js_statements(self.STUBS + r"""
+            var root = document.createElement('div');
+            document.body.appendChild(root);
+            var map = createTrafficMap(root, world);
+            var q = s => root.querySelector(s);
+            var read = () => ({ showing: q('[data-tm="showing"]').hidden ? null : q('[data-tm="showing"]').textContent,
+                                noun: q('[data-tm="noun"]').textContent });
+            var out = {};
+            map.setData(mapData, new Set(), false);
+            out.whole = read();
+            map.setData(Object.assign({}, mapData, { type: 'dns', hasBytes: false }), new Set(), true);
+            out.dns = read();
+            map.setData(Object.assign({}, mapData, { type: 'conn_openvpn', hasBytes: true }), new Set(), true);
+            out.conn = read();
+            map.setData(Object.assign({}, mapData, { type: 'all', hasBytes: true }), new Set(), true);
+            out.all = read();
+            map.setData({ start: null, span: 0, bins: 1200, flows: 0, alertCount: 0, geo: mapData.geo, type: 'dns',
+                          hasBytes: false, buckets: [], alerts: [], totals: {} }, new Set(), false);
+            out.empty = q('[data-tm="note"]').textContent;
+            window.__jsdom_result = out;
+            map.destroy();
+        """, with_d3=True)
+        self.assertEqual(result['whole'], {'showing': None, 'noun': 'flows'})
+        self.assertEqual(result['dns'], {'showing': 'Showing DNS Queries', 'noun': 'records'})
+        self.assertEqual(result['conn']['noun'], 'connections')
+        self.assertEqual(result['all'], {'showing': 'Showing All Events', 'noun': 'events'})
+        self.assertEqual(result['empty'], 'No DNS Queries or alerts to map')
 
     def test_resize_on_the_welcome_screen_leaves_it_hidden(self):
         """currentMd5 outlives a return to the welcome screen - a resize

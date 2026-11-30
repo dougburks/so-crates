@@ -713,6 +713,24 @@ class TestMMS(unittest.TestCase):
             {'service': 'stop', 'object': 'Fixture_App', 'result': 'vmd-state: 2'},
         ], "the select's one item was refused; the stop was answered with an error PDU")
 
+    def test_a_capture_that_starts_after_the_association(self):
+        """tshark learns which presentation context carries MMS from the
+        association's opening; without one, it's told context 3, where
+        IEC 61850 puts it (shark_analyzer._DECODE_OPTIONS) - found in five
+        real substation captures that decoded no MMS at all."""
+        from tests.pcap_fixtures import write_pcap
+        from tests.protocol_fixtures import mms_packets_mid_association
+        pcap = os.path.join(self.tmpdir, 'mms-mid.pcap')
+        write_pcap(pcap, mms_packets_mid_association())
+        records = shark_analyzer.run_tshark(pcap)
+        flows = [r for r in records if r['event_type'] == 'flow']
+        self.assertEqual([f['app_proto'] for f in flows], ['mms'])
+        m = next(r['mms'] for r in records if r['event_type'] == 'mms')
+        self.assertEqual(m['services'], {'read': 1, 'identify': 1, 'write': 2, 'stop': 1})
+        self.assertNotIn('initiate', m, 'the association was never seen')
+        self.assertEqual([a['service'] for a in (r['mms_action'] for r in records if r['event_type'] == 'mms_action')],
+                         ['write', 'write', 'stop'])
+
     def test_names_and_values(self):
         from shark_protocols import _mms_data, _mms_name, _MMS_SERVICES, _MMS_CHANGES
         self.assertEqual([_mms_name(_MMS_SERVICES, n) for n in ('4', '5', '44', '99')], ['read', 'write', 'kill', '99'])
@@ -1509,6 +1527,218 @@ class TestMemcache(unittest.TestCase):
         self.assertEqual(counts.get('memcache'), 6)
         self.assertNotIn('conn_memcache', counts, 'records, not a connection card')
         self.assertNotIn(db.PROBED_CONNECTION_TYPE, counts, 'nor are the random bytes a probe')
+
+
+@unittest.skipUnless(HAS_TSHARK, 'tshark not installed')
+class TestWSDiscovery(unittest.TestCase):
+    """tests/protocol_fixtures.write_wsd_pcap: one record per WS-Discovery
+    Probe or Resolve and its replies, per Hello or Bye, and per message to
+    the port that isn't WS-Discovery - with what Suricata 8.0.8 logged for
+    the capture (tests/data/wsd_fixture.eve.json): flows it gives no
+    protocol."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.protocol_fixtures import write_wsd_pcap
+        cls.tmpdir = tempfile.mkdtemp()
+        cls.pcap = os.path.join(cls.tmpdir, 'wsd.pcap')
+        write_wsd_pcap(cls.pcap)
+        cls.records = shark_analyzer.run_tshark(cls.pcap)
+        cls.wsd = [r for r in cls.records if r['event_type'] == 'wsd']
+        cls.by_port = {r['src_port']: r['wsd'] for r in cls.wsd if r['src_port'] != 3702}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
+
+    def test_a_multicast_probe_and_every_devices_match(self):
+        from tests.protocol_fixtures import CLIENT, WSD_CAMERA, WSD_PRINTER
+        probe = self.by_port[53273]
+        self.assertEqual({k: probe[k] for k in ('message', 'types', 'multicast', 'transmissions', 'responses',
+                                                 'response', 'responders', 'answered')},
+                         {'message': 'Probe', 'types': ['wsdp:Device'], 'multicast': True, 'transmissions': 2,
+                          'responses': 3, 'response': 'ProbeMatches', 'responders': [WSD_PRINTER, WSD_CAMERA],
+                          'answered': True})
+        self.assertNotIn('amplification', probe, 'asked of the group, not one device')
+        self.assertEqual([(m['responder'], m['types'], m['xaddrs']) for m in probe['matches']],
+                         [(WSD_PRINTER, ['wsdp:Device', 'wprt:PrintDeviceType'],
+                           [f'http://{WSD_PRINTER}:5357/e762ae39-f18a-00e7-ba68-e9ffd915458c/']),
+                          (WSD_CAMERA, ['dn:NetworkVideoTransmitter'], [f'http://{WSD_CAMERA}/onvif/device_service'])],
+                         "the printer's repeated answer is one match")
+        self.assertEqual(probe['matches'][1]['scopes'],
+                         ['onvif://www.onvif.org/type/video_encoder', 'onvif://www.onvif.org/name/Lobby'])
+        self.assertEqual(next(r for r in self.wsd if r['wsd'] is probe)['src_ip'], CLIENT)
+
+    def test_an_unanswered_resolve(self):
+        self.assertEqual({k: self.by_port[53274][k] for k in ('message', 'endpoint', 'answered')},
+                         {'message': 'Resolve', 'endpoint': 'uuid:4509a320-0048-00f7-00f3-0025074f4777',
+                          'answered': False})
+
+    def test_announcements_and_a_match_from_before_the_capture(self):
+        from tests.protocol_fixtures import WSD_CAMERA_ID, WSD_PRINTER_ID
+        own = {r['wsd']['message']: r['wsd'] for r in self.wsd if r['src_port'] == 3702}
+        self.assertEqual({k: own['Hello'][k] for k in ('endpoint', 'types', 'transmissions')},
+                         {'endpoint': WSD_PRINTER_ID, 'types': ['wsdp:Device', 'wprt:PrintDeviceType'], 'transmissions': 2})
+        self.assertNotIn('answered', own['Hello'])
+        self.assertEqual(own['Bye']['endpoint'], WSD_CAMERA_ID)
+        self.assertEqual([m['endpoint'] for m in own['ProbeMatches']['matches']], [WSD_CAMERA_ID])
+
+    def test_a_scanners_probes_and_the_reflectors(self):
+        fault, direct = self.by_port[40961], self.by_port[40962]
+        self.assertEqual({k: fault[k] for k in ('message', 'payload', 'response', 'request_bytes', 'amplification')},
+                         {'message': 'invalid', 'payload': '<:>', 'response': 'Fault', 'request_bytes': 3,
+                          'amplification': round(fault['response_bytes'] / 3, 1)})
+        self.assertTrue(fault['fault'].startswith('Validation constraint violation'))
+        self.assertEqual((direct['message'], direct['answered'], 'multicast' in direct), ('Probe', True, False))
+        self.assertGreater(direct['amplification'], 1)
+        self.assertEqual((self.by_port[40963]['payload'], self.by_port[40963]['answered']),
+                         ('<tds:GetDeviceInformation />', False))
+
+    def test_xml_with_a_dtd_is_never_parsed(self):
+        dtd = self.by_port[40964]
+        self.assertEqual(dtd['message'], 'invalid')
+        self.assertTrue(dtd['payload'].startswith('<?xml version="1.0"?><!DOCTYPE lolz'))
+
+    def test_a_dtd_in_utf16_is_never_parsed_either(self):
+        envelope = ('<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+                    'xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing"><s:Header>'
+                    '<a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/{}</a:Action>'
+                    '</s:Header><s:Body/></s:Envelope>')
+        from shark_protocols import _wsd_parse
+        self.assertEqual(_wsd_parse(envelope.format('Probe').encode('utf-16')), {'message': 'Probe'})
+        with_dtd = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE e [<!ENTITY a "Probe">]>' + envelope.format('&a;')
+        self.assertIsNone(_wsd_parse(with_dtd.encode('utf-16')),
+                          "a search of the bytes doesn't find <!DOCTYPE in UTF-16")
+
+    def test_the_merge_adds_the_records(self):
+        from scripts.compare_shark_suricata import compare
+        report = compare(_load_eve('wsd_fixture.eve.json'), self.records)['flow']
+        self.assertEqual((report['matched'], report['differences']), (11, []))
+        d = os.path.join(self.tmpdir, 'analysis')
+        os.makedirs(d)
+        shutil.copy(self.pcap, d)
+        events_db = os.path.join(d, 'events.db')
+        db.create_sqlite_db(events_db, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data',
+                                                    'wsd_fixture.eve.json'))
+        self.assertTrue(shark_analyzer.build(d, os.path.join(d, 'wsd.pcap')))
+        shark_analyzer.merge(d)
+        counts = db.get_event_types_sqlite(events_db)
+        self.assertEqual(counts.get('wsd'), 9)
+        self.assertNotIn('conn_xml', counts, 'records, not a connection card')
+
+
+@unittest.skipUnless(HAS_TSHARK, 'tshark not installed')
+class TestKNXnetIP(unittest.TestCase):
+    """tests/protocol_fixtures.write_knxip_pcap: one record per KNXnet/IP
+    flow - with what Suricata 8.0.8 logged for the capture
+    (tests/data/knxip_fixture.eve.json): flows it gives no protocol."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.protocol_fixtures import write_knxip_pcap
+        cls.tmpdir = tempfile.mkdtemp()
+        cls.pcap = os.path.join(cls.tmpdir, 'knxip.pcap')
+        write_knxip_pcap(cls.pcap)
+        cls.records = shark_analyzer.run_tshark(cls.pcap)
+        cls.flows = {(r['src_ip'], r['src_port']): r['knxip'] for r in cls.records if r['event_type'] == 'knxip'}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
+
+    def test_a_gateway_describes_itself(self):
+        from tests.protocol_fixtures import KNX_SCANNER
+        described = self.flows[(KNX_SCANNER, 3672)]
+        self.assertTrue(described['answered'])
+        self.assertEqual(described['device'], {
+            'medium': 'TP1', 'individual_address': '1.1.250', 'project_installation': 0, 'serial': '00:c5:01:02:03:ff',
+            'multicast': '224.0.23.12', 'mac': '00:c5:01:aa:0b:0c', 'name': 'Office IP Interface',
+            'families': ['core v2', 'device management v2', 'tunnelling v2', 'routing v2']})
+
+    def test_a_multicast_search_answered_from_another_flow(self):
+        from tests.protocol_fixtures import CLIENT, KNX_GATEWAY
+        self.assertEqual(self.flows[(CLIENT, 3671)], {'services': {'Search Request': 1}, 'answered': True,
+                                                      'responders': [KNX_GATEWAY]})
+        self.assertEqual(self.flows[(KNX_GATEWAY, 3671)]['device']['name'], 'Office IP Interface')
+
+    def test_a_tunnel_its_group_writes_and_programming(self):
+        from tests.protocol_fixtures import KNX_SCANNER
+        tunnel = self.flows[(KNX_SCANNER, 40000)]
+        self.assertEqual({k: tunnel[k] for k in ('connection_type', 'layer', 'status', 'channel', 'tunnel_address')},
+                         {'connection_type': 'tunnel', 'layer': 'link layer', 'status': 'accepted', 'channel': 7,
+                          'tunnel_address': '1.1.250'})
+        self.assertEqual((tunnel['group_writes'], tunnel['values'], tunnel['group_reads']),
+                         ({'1/2/3': 1, '2/1/10': 1}, {'1/2/3': '1', '2/1/10': '0c1a'}, {'1/2/4': 1}))
+        self.assertEqual(tunnel['management'], ['IndividualAddress_Write 0/0/0', 'Master_Reset 1.1.5', 'Memory_Write 1.1.5'])
+        self.assertEqual(tunnel['programming'], ['IndividualAddress_Write', 'Master_Reset', 'Memory_Write'])
+        self.assertEqual(tunnel['services']['Tunnelling Request'], 6)
+
+    def test_a_refused_tunnel_and_device_management(self):
+        from tests.protocol_fixtures import CLIENT, KNX_SCANNER
+        refused = self.flows[(KNX_SCANNER, 40001)]
+        self.assertEqual((refused['status'], 'channel' in refused), ('no more connections', False))
+        management = self.flows[(CLIENT, 50001)]
+        self.assertEqual({k: management[k] for k in ('connection_type', 'status', 'management', 'programming')},
+                         {'connection_type': 'device management', 'status': 'accepted',
+                          'management': ['M_PropWrite.req'], 'programming': ['M_PropWrite.req']})
+
+    def test_routing_and_knx_ip_secure(self):
+        from tests.protocol_fixtures import KNX_ROUTER, KNX_SECURE_ROUTER
+        self.assertEqual(self.flows[(KNX_ROUTER, 3671)], {
+            'services': {'Routing Indication': 2}, 'sources': ['1.1.20'], 'group_writes': {'0/0/1': 1},
+            'values': {'0/0/1': '0'}, 'group_reads': {'0/0/2': 1}})
+        self.assertEqual(self.flows[(KNX_SECURE_ROUTER, 3671)], {'services': {'Secure Wrapper': 1}, 'secure': True})
+
+    @staticmethod
+    def _fed(*frames):
+        """A KNXnetIP fed (src, sport, dst, dport, frame hex) packets - its bodies by (src, sport)."""
+        from shark_protocols import KNXnetIP, Packet
+        knx = KNXnetIP()
+        for i, (src, sport, dst, dport, frame) in enumerate(frames):
+            key = tuple(sorted(((src, sport), (dst, dport))))
+            flow = shark_analyzer._Flow(key, 'UDP', 4, src, dst, sport, dport, 1.0, '0')
+            knx.feed(Packet(i + 1, 1.0 + i, flow, sport, dport, 'kip', src, dst), {'@kip': [frame]})
+        return {(f.client, f.cport): body for f, _when, _type, body in knx.finish()}
+
+    @staticmethod
+    def _tunnelled(cemi):
+        body = '04070000' + cemi
+        return f'06100420{6 + len(body) // 2:04x}' + body
+
+    def test_a_tunnel_confirmation_isnt_a_second_write(self):
+        write = '2900bce011050a03010081'           # L_Data.ind: 1.1.5 writes 1 to 1/2/3
+        bodies = self._fed(('10.0.0.5', 50000, '10.0.0.9', 3671, self._tunnelled('11' + write[2:])),
+                           ('10.0.0.9', 3671, '10.0.0.5', 50000, self._tunnelled('2e' + write[2:])))
+        self.assertEqual(next(iter(bodies.values()))['group_writes'], {'1/2/3': 1}, 'the L_Data.con echoes the .req')
+
+    def test_data_secure_isnt_ip_secure(self):
+        bodies = self._fed(('10.0.0.5', 50000, '10.0.0.9', 3671, self._tunnelled('2900bce011050a030103f1')))
+        body = next(iter(bodies.values()))
+        self.assertEqual((body.get('data_secure'), 'secure' in body), (True, False),
+                         'an encrypted telegram in a plain tunnel - the connection itself has no KNX IP Secure')
+
+    def test_an_answer_pairs_only_with_its_own_request(self):
+        hpai = '08010a0000050e57'                   # answer to 10.0.0.5:3671
+        bodies = self._fed(('10.0.0.5', 3671, '224.0.23.12', 3671, '0610020100 0e'.replace(' ', '') + hpai),
+                           ('10.0.0.7', 3671, '10.0.0.5', 3671, '06100206000804' + '00'))
+        self.assertEqual(bodies[('10.0.0.5', 3671)], {'services': {'Search Request': 1}, 'answered': False},
+                         "a connect response isn't an answer to a search")
+
+    def test_the_merge_adds_the_records(self):
+        from scripts.compare_shark_suricata import compare
+        report = compare(_load_eve('knxip_fixture.eve.json'), self.records)['flow']
+        self.assertEqual((report['matched'], report['differences']), (8, []))
+        d = os.path.join(self.tmpdir, 'analysis')
+        os.makedirs(d)
+        shutil.copy(self.pcap, d)
+        events_db = os.path.join(d, 'events.db')
+        db.create_sqlite_db(events_db, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data',
+                                                    'knxip_fixture.eve.json'))
+        self.assertTrue(shark_analyzer.build(d, os.path.join(d, 'knxip.pcap')))
+        shark_analyzer.merge(d)
+        counts = db.get_event_types_sqlite(events_db)
+        self.assertEqual(counts.get('knxip'), 8)
+        self.assertNotIn('conn_kip', counts, 'records, not a connection card')
 
 
 @unittest.skipUnless(HAS_TSHARK, 'tshark not installed')
@@ -3913,6 +4143,24 @@ class TestHostileProtocolInput(unittest.TestCase):
         from shark_protocols import _resp_value
         with self.assertRaises(ValueError):
             _resp_value(b'|0\r\n' * 2000 + b'+OK\r\n', 0)
+
+    def test_knx_frames_cut_short_or_lying_about_their_lengths(self):
+        from shark_protocols import KNXnetIP, Packet, _cemi
+        flow = shark_analyzer._Flow(('k',), 'UDP', 4, '10.0.0.5', '10.0.0.9', 3671, 3671, 1.0, '0')
+        packet = Packet(1, 1.0, flow, 3671, 3671, 'kip', '10.0.0.5', '10.0.0.9')
+        knx = KNXnetIP()
+        for frame in ('0610', '061002040006', '06100204000a3601', '061004200008ff07', '0610042000ff04070000110f',
+                      '0610020600080000', '06100205001408010000000000000801', '0610053000062900'):
+            knx.feed(packet, {'@kip': [frame]})
+        self.assertEqual(len(knx.finish()), 1)
+        self.assertIsNone(_cemi(b'\x11\xff'))
+        self.assertEqual(_cemi(b'\x29\x00\xbc\xe0\x11\x14\x00\x01\x05')[3], '', 'a TPDU length past the frame')
+
+    def test_zabbix_table_field_names_that_arent_text(self):
+        from shark_protocols import _zabbix_secrets
+        found = {}
+        _zabbix_secrets({'hosts': {'fields': [['tls_psk'], 'tls_psk', None], 'data': [[1, 'secret', 2]]}}, found)
+        self.assertEqual(found, {'tls_psk': 1}, 'a field name the fuzzer made a list is skipped, not raised on')
 
     def test_a_truncated_tds_rpc(self):
         from shark_protocols import _tds_rpc

@@ -1,5 +1,64 @@
 # Release Notes
 
+## 5.4.0
+
+### Protocols from tshark
+
+- **WS-Discovery** - a record for each Probe or Resolve and its replies:
+  the device types asked for, each device that answered with its types,
+  scopes and service addresses, a SOAP fault's reason, and the bytes
+  each way - for a request sent straight to one device, how many times
+  it came back amplified. And a record for each Hello or Bye a device
+  sent. A scanner's broken XML sent to the port is recorded too. These
+  were connection cards before
+- **KNXnet/IP** (KNX building automation - lights, blinds, heating) - a
+  record for each flow: a gateway's name, KNX address, serial number and
+  services from its answer to a search or description, a tunnel or
+  device-management connection's result and tunnel address, the group
+  addresses written (with their last values) and read, and the commands
+  that program a device. KNX IP Secure and Data Secure are noted. These
+  were connection cards before
+- **Findings** - a KNX device programmed or reset through a KNXnet/IP
+  gateway is high; a device answering a WS-Discovery request sent
+  straight to it with a larger reply (a reflector), and a KNXnet/IP connection accepted
+  without KNX IP Secure, are medium; a message that isn't WS-Discovery
+  sent to its port, and a KNXnet/IP gateway describing itself, are low
+
+### Traffic Map
+
+- **Follows the tab** - as the Sankey Diagram does: on a record type's
+  tab (DNS, HTTP, a protocol from tshark...), that type's records fly
+  instead of flows, with the alerts over them; on Findings, the records
+  its rules matched; on All Events, every event. Network Alerts and
+  Flow still show every flow
+
+### Updates
+
+- **ThreatDefence Agentic Attacks** - a new Suricata ruleset in the Rules
+  modal, off by default and baked into the image: ThreatDefence's rules
+  for AI agent attack frameworks (PentAGI, HexStrike, Strix, Agent
+  Zero...) - their tool traffic, C2 and infrastructure. It's fetched from
+  the newest GitHub release, since it isn't in suricata-update's index
+- **CyberChef** is updated to v11.6.0 - with X.509 certificate bundle
+  parsing and newer versions of the libraries it runs on
+
+### Fixes
+
+- **Send to CyberChef** delivers data that took more than a second or
+  two to fetch - a large stored file, a long stream. CyberChef marks
+  itself loaded for only a second, and SO-CRATES, waiting for that mark,
+  could miss it and give up with "CyberChef did not finish loading"
+- A pasted URL's field gives up its focus once its analysis starts, so
+  the hotkeys (`>` for the next theme) work instead of typing into it
+- MMS in a capture that starts after its connection's association
+  opened - as most captures of a long-lived substation connection do -
+  is read now. tshark learns which OSI presentation context carries MMS
+  from the association, so it decoded none of it, and the connection was
+  a PRES connection card; it's told the context IEC 61850 uses now
+- A Zabbix proxy configuration whose table names a column with something
+  other than text no longer costs that packet's Zabbix record - found by
+  fuzzing the parsers again
+
 ## 5.3.0
 
 ### Protocols from tshark

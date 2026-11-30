@@ -1988,6 +1988,556 @@ class SSDP:
         return self.records
 
 
+# ---------------------------------------------------------------- WS-Discovery
+#
+# WS-Discovery (UDP 3702): SOAP over UDP that Windows, printers, scanners,
+# ONVIF cameras and Siemens and other ICS engineering tools use to find
+# devices on the LAN - a Probe or Resolve multicast to 239.255.255.250 or
+# ff02::c, answered by each matching device straight to the asker, and a
+# Hello or Bye from a device joining or leaving. tshark has no dissector
+# for it, only its XML one (by port), so the message is read here from
+# its bytes. One record per request and its replies: what it asked for
+# (device types, scopes, or the endpoint to resolve), who answered, with
+# each device's endpoint, types and service addresses (XAddrs), and the
+# bytes each way. A Hello or Bye, or a reply to a request before the
+# capture began, is a record of its own.
+#
+# Internet scanners send WS-Discovery to find reflectors: a device that
+# answers a request sent straight to it - even one that isn't
+# WS-Discovery at all, which many answer with a SOAP fault - sends far
+# more back than it got, the amplifier of the 2019 attacks. A request
+# that isn't a SOAP envelope is still a record ('invalid', with the start
+# of what was sent), and a request sent to one address rather than the
+# group gets its amplification once answered. XML with a DTD is never
+# parsed (no entity expansion): it's recorded as invalid too.
+
+WSD_PORT = 3702
+_WSD_REQUESTS = ('Probe', 'Resolve')
+_WSD_ANNOUNCEMENTS = ('Hello', 'Bye')
+_WSD_REPLIES = ('ProbeMatches', 'ResolveMatches', 'Fault')
+_WSD_MAX_LIST = 50          # matches, responders, and the items of each list
+_WSD_MAX_TEXT = 300
+_WSD_MAX_ELEMENTS = 5000    # elements read from one message
+_WSD_SNIPPET = 100          # bytes of an invalid message kept
+
+
+def _wsd_local(tag):
+    """An element's name without its namespace ('{...}Probe' -> 'Probe')."""
+    return tag.rsplit('}', 1)[-1] if isinstance(tag, str) else ''
+
+
+def _wsd_text(element):
+    text = ' '.join((element.text or '').split()) if element is not None else ''
+    return text[:_WSD_MAX_TEXT]
+
+
+def _wsd_words(element):
+    """A space-separated list element (Types, Scopes, XAddrs) as its items."""
+    return list(dict.fromkeys(w[:_WSD_MAX_TEXT] for w in (element.text or '').split()))[:_WSD_MAX_LIST] \
+        if element is not None else []
+
+
+def _wsd_snippet(raw):
+    return ''.join(c if c.isprintable() else '.' for c in raw[:_WSD_SNIPPET].decode('utf-8', 'replace'))
+
+
+def _wsd_describe(element):
+    """What a Hello, Bye, ProbeMatch or ResolveMatch says about its device."""
+    first = {}
+    for i, child in enumerate(element.iter()):
+        if i > _WSD_MAX_ELEMENTS:
+            break
+        first.setdefault(_wsd_local(child.tag), child)
+    out = {}
+    if _wsd_text(first.get('Address')):
+        out['endpoint'] = _wsd_text(first.get('Address'))
+    for name, key in (('Types', 'types'), ('Scopes', 'scopes'), ('XAddrs', 'xaddrs')):
+        if _wsd_words(first.get(name)):
+            out[key] = _wsd_words(first.get(name))
+    version = _int(_wsd_text(first.get('MetadataVersion')))
+    if version is not None:
+        out['metadata_version'] = version
+    return out
+
+
+def _xml_without_dtd(raw):
+    """Whether raw is well-formed XML with no document type declaration -
+    asked of expat itself, so the XML's own encoding (UTF-16, say) can't
+    hide one from a search of its bytes."""
+    import xml.parsers.expat
+
+    def refuse(*_args):
+        raise ValueError('DTD')
+    parser = xml.parsers.expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = refuse
+    parser.EntityDeclHandler = refuse
+    try:
+        parser.Parse(raw, True)
+    except (xml.parsers.expat.ExpatError, ValueError, LookupError, RecursionError):
+        return False
+    return True
+
+
+def _wsd_parse(raw):
+    """A WS-Discovery message's bytes as {'message', 'message_id',
+    'relates_to', ...} - or None for anything that isn't a SOAP envelope
+    (or has a DTD, never parsed)."""
+    import xml.etree.ElementTree as ElementTree
+    if not _xml_without_dtd(raw):
+        return None
+    try:
+        root = ElementTree.fromstring(raw)
+    except (ElementTree.ParseError, ValueError, LookupError, RecursionError):
+        return None
+    if _wsd_local(root.tag) != 'Envelope':
+        return None
+    header = body = None
+    for child in root:
+        name = _wsd_local(child.tag)
+        if name == 'Header' and header is None:
+            header = child
+        elif name == 'Body' and body is None:
+            body = child
+    fields = {}
+    for child in (header if header is not None else ()):
+        fields.setdefault(_wsd_local(child.tag), _wsd_text(child))
+    content = next(iter(body), None) if body is not None else None
+    # The message is the Action's last part (.../discovery/Probe) - or,
+    # without one, the body's first element
+    action = fields.get('Action', '')
+    message = action.rstrip('/').rsplit('/', 1)[-1] if action else ''
+    if not message and content is not None:
+        message = _wsd_local(content.tag)
+    parsed = {'message': message[:_WSD_MAX_TEXT] or 'unknown'}
+    for name, key in (('MessageID', 'message_id'), ('RelatesTo', 'relates_to')):
+        if fields.get(name):
+            parsed[key] = fields[name]
+    if content is None:
+        return parsed
+    if _wsd_local(content.tag) == 'Fault':
+        parsed['message'] = 'Fault'
+        reason = ''
+        for i, child in enumerate(content.iter()):
+            if i > _WSD_MAX_ELEMENTS:
+                break
+            if _wsd_local(child.tag) in ('Text', 'faultstring') and _wsd_text(child):
+                reason = _wsd_text(child)
+                break
+        if reason:
+            parsed['fault'] = reason
+        return parsed
+    if parsed['message'] in _WSD_REPLIES:
+        matches = []
+        for i, child in enumerate(content.iter()):
+            if i > _WSD_MAX_ELEMENTS or len(matches) >= _WSD_MAX_LIST:
+                break
+            if _wsd_local(child.tag) in ('ProbeMatch', 'ResolveMatch'):
+                matches.append(_wsd_describe(child))
+        parsed['matches'] = matches
+    else:
+        parsed.update(_wsd_describe(content))
+    return parsed
+
+
+class WSDiscovery:
+    """WS-Discovery - see the comment above."""
+    event_type = 'wsd'
+    app_protos = ('xml',)       # tshark's XML dissector, which it runs on port 3702
+    fields = ('@xml',)
+
+    def __init__(self):
+        self.records = []
+        self.requests = {}       # (asker's address, message ID) -> request body
+        self.by_id = {}          # message ID -> its request bodies (an IPv4 and an IPv6 copy...)
+        self.on_flow = {}        # flow key -> its latest request with no message ID (an invalid one)
+        self.announced = {}      # (sender, message ID) -> Hello/Bye body
+        self.started = {}        # id(body) -> its request's time and flow
+
+    def feed(self, pkt, v):
+        if WSD_PORT not in (_int(pkt.sport), _int(pkt.dport)):
+            return               # XML on some other port
+        raw = _hex(_first(v['@xml']))
+        if not raw:
+            return
+        parsed = _wsd_parse(raw)
+        message = parsed['message'] if parsed else 'invalid'
+        message_id = parsed.get('message_id') if parsed else None
+        open_request = self.on_flow.get(pkt.flow.key)
+        reply = message in _WSD_REPLIES or bool(parsed and parsed.get('relates_to')) or (
+            # anything else coming back to whoever sent a request on this
+            # flow - a device's answer to a probe that wasn't WS-Discovery
+            message not in _WSD_REQUESTS + _WSD_ANNOUNCEMENTS and open_request is not None
+            and self.started[id(open_request)][2] == pkt.dst)
+        if reply:
+            self._reply(pkt, raw, parsed)
+            return
+        if message in _WSD_ANNOUNCEMENTS:
+            key = (pkt.src, message_id)
+            if message_id and key in self.announced:
+                body = self.announced[key]
+                body['transmissions'] = body.get('transmissions', 1) + 1
+                return
+            body = {'message': message, **{k: x for k, x in parsed.items() if k != 'message'}}
+            if message_id:
+                self.announced[key] = body
+            self.records.append((pkt.flow, pkt.when, self.event_type, body))
+            return
+        # A request - a Probe, a Resolve, or anything else sent to the port
+        key = (pkt.src, message_id) if message_id else None
+        body = self.requests.get(key) if key else self.on_flow.get(pkt.flow.key)
+        # A message ID names one message, however many times it's sent
+        # (SOAP over UDP repeats each, answered or not); a request without
+        # one is the same request again only while unanswered
+        if body is not None and (message_id or 'responses' not in body and body.get('payload') == _wsd_snippet(raw)):
+            body['transmissions'] = body.get('transmissions', 1) + 1
+            return
+        body = {'message': message}
+        if parsed:
+            body.update((k, x) for k, x in parsed.items() if k != 'message')
+        else:
+            body['payload'] = _wsd_snippet(raw)
+        if _to_group(pkt):
+            body['multicast'] = True
+        body['request_bytes'] = len(raw)
+        self.records.append((pkt.flow, pkt.when, self.event_type, body))
+        self.started[id(body)] = (pkt.when, pkt.flow, pkt.src)
+        if key:
+            self.requests[key] = body
+            self.by_id.setdefault(message_id, []).append(body)
+        else:
+            self.on_flow[pkt.flow.key] = body
+
+    def _reply(self, pkt, raw, parsed):
+        relates = parsed.get('relates_to') if parsed else None
+        candidates = self.by_id.get(relates, []) if relates else []
+        # A reply goes back to whoever asked - of an IPv4 and an IPv6 copy
+        # of the same request, the one this reply is addressed to
+        body = next((b for b in candidates if self.started[id(b)][2] == pkt.dst), None) or \
+            (candidates[0] if candidates else None)
+        if body is None:
+            request = self.on_flow.get(pkt.flow.key)
+            if request is not None and self.started[id(request)][2] == pkt.dst:
+                body = request
+        if body is None:
+            # A reply to a request before the capture began
+            body = {k: x for k, x in parsed.items()} if parsed else {'message': 'invalid', 'payload': _wsd_snippet(raw)}
+            body['response_bytes'] = len(raw)
+            self.records.append((pkt.flow, pkt.when, self.event_type, body))
+            return
+        started, flow, _asker = self.started[id(body)]
+        body['responses'] = body.get('responses', 0) + 1
+        body['response_bytes'] = body.get('response_bytes', 0) + len(raw)
+        if 'response' not in body:
+            body['response'] = parsed['message'] if parsed else 'invalid'
+            body['response_time'] = round(pkt.when - started, 6)
+        responders = body.setdefault('responders', [])
+        if pkt.src not in responders and len(responders) < _WSD_MAX_LIST:
+            responders.append(pkt.src)
+        if parsed and parsed.get('fault') and 'fault' not in body:
+            body['fault'] = parsed['fault']
+        matches = body.setdefault('matches', []) if parsed and parsed.get('matches') else body.get('matches')
+        for match in (parsed or {}).get('matches', ()):
+            entry = {'responder': pkt.src, **match}
+            if entry not in matches and len(matches) < _WSD_MAX_LIST:
+                matches.append(entry)
+
+    def finish(self):
+        for _flow, _when, _type, body in self.records:
+            if body['message'] in _WSD_ANNOUNCEMENTS or id(body) not in self.started:
+                continue
+            body['answered'] = 'responses' in body
+            if body['answered'] and not body.get('multicast') and body.get('request_bytes'):
+                body['amplification'] = round(body['response_bytes'] / body['request_bytes'], 1)
+        return self.records
+
+
+# ---------------------------------------------------------------- KNXnet/IP
+#
+# KNXnet/IP (UDP and TCP 3671): KNX building automation - lights, blinds,
+# heating, access - reached over IP through a gateway. A client searches
+# for gateways (multicast 224.0.23.12) or asks one to describe itself, then
+# opens a tunnel to the KNX bus, or a device-management connection to the
+# gateway itself; a router copies bus telegrams to and from the multicast
+# group (routing). Through a tunnel, telegrams write and read group
+# addresses (a light switched, a setpoint changed) or program a device -
+# its memory, properties or individual address written, restarted or
+# reset to factory settings - what ETS does, and anyone who reaches an
+# unsecured gateway can. KNX IP Secure (encrypted sessions and routing)
+# and KNX Data Secure (encrypted telegrams) are noted, never read.
+#
+# One record per flow: the services seen, the gateway's description of
+# itself from a search or description response (name, KNX individual
+# address, serial number, MAC, the service families it offers), a
+# connection's type, result and tunnel address, the group addresses
+# written (with the last value) and read, the device-management commands
+# sent, and the KNX devices that sent telegrams. A search or description
+# answered on another flow - a multicast search's answers come straight
+# back from each gateway - marks the asking flow answered, with who
+# answered. Read from the frame's bytes, which tshark's KNXnet/IP
+# dissector covers whole (@kip).
+
+KNXIP_PORT = 3671
+_KNXIP_SERVICES = {
+    0x0201: 'Search Request', 0x0202: 'Search Response', 0x0203: 'Description Request',
+    0x0204: 'Description Response', 0x0205: 'Connect Request', 0x0206: 'Connect Response',
+    0x0207: 'Connection State Request', 0x0208: 'Connection State Response', 0x0209: 'Disconnect Request',
+    0x020a: 'Disconnect Response', 0x020b: 'Extended Search Request', 0x020c: 'Extended Search Response',
+    0x0310: 'Device Configuration Request', 0x0311: 'Device Configuration Ack', 0x0420: 'Tunnelling Request',
+    0x0421: 'Tunnelling Ack', 0x0422: 'Tunnelling Feature Get', 0x0423: 'Tunnelling Feature Response',
+    0x0424: 'Tunnelling Feature Set', 0x0425: 'Tunnelling Feature Info', 0x0530: 'Routing Indication',
+    0x0531: 'Routing Lost Message', 0x0532: 'Routing Busy', 0x0533: 'Routing System Broadcast',
+    0x0740: 'Remote Diagnostic Request', 0x0741: 'Remote Diagnostic Response',
+    0x0742: 'Remote Basic Configuration Request', 0x0743: 'Remote Reset Request', 0x0950: 'Secure Wrapper',
+    0x0951: 'Session Request', 0x0952: 'Session Response', 0x0953: 'Session Authenticate',
+    0x0954: 'Session Status', 0x0955: 'Timer Notify'}
+_KNXIP_ASKS = {0x0201, 0x0203, 0x0205, 0x020b}       # requests a gateway answers, perhaps on another flow
+_KNXIP_ANSWERS = {0x0202: 0x0201, 0x0204: 0x0203, 0x0206: 0x0205, 0x020c: 0x020b}  # answer -> its request
+_KNXIP_SECURE = {0x0950, 0x0951, 0x0952, 0x0953, 0x0954, 0x0955}
+_KNXIP_FAMILIES = {2: 'core', 3: 'device management', 4: 'tunnelling', 5: 'routing', 6: 'remote logging',
+                   7: 'remote configuration', 8: 'object server', 9: 'security'}
+_KNXIP_CONNECTION_TYPES = {3: 'device management', 4: 'tunnel', 6: 'remote logging', 7: 'remote configuration',
+                           8: 'object server'}
+_KNXIP_LAYERS = {0x02: 'link layer', 0x04: 'raw', 0x80: 'bus monitor'}
+_KNXIP_STATUS = {0x00: 'accepted', 0x01: 'host protocol type not supported', 0x02: 'version not supported',
+                 0x04: 'sequence number out of order', 0x21: 'connection ID not found',
+                 0x22: 'connection type not supported', 0x23: 'connection option not supported',
+                 0x24: 'no more connections', 0x25: 'no more unique connections', 0x26: 'data connection error',
+                 0x27: 'KNX connection error', 0x28: 'not authorized', 0x29: 'tunnelling layer not supported'}
+_KNX_MEDIA = {0x02: 'TP1', 0x04: 'PL110', 0x10: 'RF', 0x20: 'IP'}
+# cEMI message codes: the link layer's data, and the device-management services
+_CEMI_DATA = {0x11: 'L_Data.req', 0x29: 'L_Data.ind', 0x2e: 'L_Data.con'}
+# ... and the transport layer's, laid out the same with no addresses (ETS
+# talking to the interface itself - how KNX Data Secure's sample comes)
+_CEMI_TRANSPORT = {0x41: 'T_Data_Connected.req', 0x89: 'T_Data_Connected.ind', 0x4a: 'T_Data_Individual.req',
+                   0x94: 'T_Data_Individual.ind'}
+_CEMI_MANAGEMENT = {0xfc: 'M_PropRead.req', 0xfb: 'M_PropRead.con', 0xf6: 'M_PropWrite.req',
+                    0xf5: 'M_PropWrite.con', 0xf7: 'M_PropInfo.ind', 0xf1: 'M_Reset.req', 0xf0: 'M_Reset.ind',
+                    0xf8: 'M_FuncPropCommand.req', 0xf9: 'M_FuncPropStateRead.req', 0xfa: 'M_FuncPropCommand.con'}
+# The application layer's services (APCI): the 4-bit ones, then the 10-bit
+# extended ones it escapes to
+_KNX_APCI = {0: 'GroupValue_Read', 1: 'GroupValue_Response', 2: 'GroupValue_Write', 3: 'IndividualAddress_Write',
+             4: 'IndividualAddress_Read', 5: 'IndividualAddress_Response', 6: 'ADC_Read', 7: 'ADC_Response',
+             8: 'Memory_Read', 9: 'Memory_Response', 10: 'Memory_Write', 12: 'DeviceDescriptor_Read',
+             13: 'DeviceDescriptor_Response', 14: 'Restart'}
+_KNX_APCI_EXTENDED = {0x1fb: 'Memory_Extended_Write', 0x1fc: 'Memory_Extended_Write_Response',
+                      0x1fd: 'Memory_Extended_Read', 0x1fe: 'Memory_Extended_Read_Response',
+                      0x2c0: 'UserMemory_Read', 0x2c2: 'UserMemory_Write', 0x2c5: 'UserManufacturerInfo_Read',
+                      0x2c7: 'FunctionPropertyCommand', 0x3d1: 'Authorize_Request', 0x3d2: 'Authorize_Response',
+                      0x3d3: 'Key_Write', 0x3d4: 'Key_Response', 0x3d5: 'PropertyValue_Read',
+                      0x3d6: 'PropertyValue_Response', 0x3d7: 'PropertyValue_Write',
+                      0x3d8: 'PropertyDescription_Read', 0x3dc: 'IndividualAddressSerialNumber_Read',
+                      0x3dd: 'IndividualAddressSerialNumber_Response', 0x3de: 'IndividualAddressSerialNumber_Write',
+                      0x3e0: 'DomainAddress_Write', 0x3e1: 'DomainAddress_Read', 0x3f1: 'SecureService'}
+# What changes a device - programming, ETS's work - rather than reading it
+KNX_PROGRAMMING = frozenset(('IndividualAddress_Write', 'Memory_Write', 'Memory_Extended_Write', 'UserMemory_Write',
+                             'Restart', 'Master_Reset', 'Key_Write', 'PropertyValue_Write',
+                             'IndividualAddressSerialNumber_Write', 'DomainAddress_Write', 'FunctionPropertyCommand',
+                             'M_PropWrite.req', 'M_Reset.req', 'M_FuncPropCommand.req'))
+_KNXIP_MAX_LIST = 50
+_KNXIP_MAX_GROUPS = 200
+
+
+def knx_individual(value):
+    return f'{value >> 12}.{(value >> 8) & 0x0f}.{value & 0xff}'
+
+
+def knx_group(value):
+    return f'{value >> 11}/{(value >> 8) & 0x07}/{value & 0xff}'
+
+
+def _knxip_frames(raw):
+    """The KNXnet/IP frames in a payload: (service type, body) - several
+    over TCP, where one segment can carry more than one."""
+    while len(raw) >= 6 and raw[0] == 0x06 and raw[1] in (0x10, 0x20):
+        service, total = struct.unpack('!HH', raw[2:6])
+        if total < 6:
+            return
+        yield service, raw[6:total]
+        raw = raw[total:]
+
+
+def _knxip_hpai(data):
+    """A host protocol address (8 bytes): 'ip:port', or '' for the NAT
+    form (0.0.0.0:0 - answer whoever sent it)."""
+    if len(data) < 8 or data[0] != 8:
+        return ''
+    ip, port = socket.inet_ntoa(data[2:6]), struct.unpack('!H', data[6:8])[0]
+    return '' if ip == '0.0.0.0' and not port else f'{ip}:{port}'
+
+
+def _knxip_dibs(data):
+    """A search or description response's description blocks: the device
+    information and supported service families, as record fields."""
+    out = {}
+    while len(data) >= 2 and data[0] >= 2:
+        length, kind, block = data[0], data[1], data[2:data[0]]
+        if kind == 0x01 and len(block) >= 52:
+            name = block[22:52].split(b'\0', 1)[0].decode('latin-1').strip()
+            out.update({'medium': _KNX_MEDIA.get(block[0], f'0x{block[0]:02x}'),
+                        'individual_address': knx_individual(struct.unpack('!H', block[2:4])[0]),
+                        'project_installation': struct.unpack('!H', block[4:6])[0],
+                        'serial': block[6:12].hex(':'), 'multicast': socket.inet_ntoa(block[12:16]),
+                        'mac': block[16:22].hex(':')})
+            if block[1] & 0x01:
+                out['programming_mode'] = True
+            if name:
+                out['name'] = ''.join(c if c.isprintable() else '.' for c in name)
+        elif kind == 0x02:
+            out['families'] = [f'{_KNXIP_FAMILIES.get(block[i], block[i])} v{block[i + 1]}'
+                               for i in range(0, len(block) - 1, 2)][:_KNXIP_MAX_LIST]
+        data = data[length:]
+    return out
+
+
+def _cemi(data):
+    """A cEMI frame: (message, source, destination, service, value) - the
+    link layer's data with its application-layer service, or a
+    device-management message with no addresses. None for anything shorter
+    than its own header."""
+    if not data:
+        return None
+    code = data[0]
+    if code in _CEMI_MANAGEMENT:
+        return _CEMI_MANAGEMENT[code], '', '', _CEMI_MANAGEMENT[code], ''
+    message = _CEMI_DATA.get(code) or _CEMI_TRANSPORT.get(code)
+    if message is None or len(data) < 2:
+        return None
+    at = 2 + data[1]                     # past the additional information
+    if len(data) < at + 7:
+        return None
+    ctrl2, source, destination, length = data[at + 1], *struct.unpack('!HH', data[at + 2:at + 6]), data[at + 6]
+    if code in _CEMI_DATA:
+        target = knx_group(destination) if ctrl2 & 0x80 else knx_individual(destination)
+        source = knx_individual(source)
+    else:
+        source = target = ''
+    tpdu = data[at + 7:at + 8 + length]
+    if not tpdu:
+        return message, source, target, '', ''
+    tpci = tpdu[0]
+    if tpci & 0x80:                      # a transport-layer control frame: connect, disconnect, ack
+        control = {0x80: 'T_Connect', 0x81: 'T_Disconnect'}.get(tpci & 0xc3, 'T_Nak' if tpci & 0x01 else 'T_Ack')
+        return message, source, target, control, ''
+    if len(tpdu) < 2:
+        return message, source, target, '', ''
+    apci4, apci10 = ((tpci & 0x03) << 2) | (tpdu[1] >> 6), ((tpci & 0x03) << 8) | tpdu[1]
+    if apci10 in _KNX_APCI_EXTENDED:
+        service = _KNX_APCI_EXTENDED[apci10]
+    elif apci4 in (11, 15):              # escaped to a 10-bit service this doesn't name
+        service = f'APCI 0x{apci10:03x}'
+    else:
+        service = _KNX_APCI.get(apci4, f'APCI {apci4}')
+    if service == 'Restart' and tpdu[1] & 0x01:
+        service = 'Master_Reset'         # a restart of the master reset type: erases what it's told to
+    value = ''
+    if service in ('GroupValue_Write', 'GroupValue_Response'):
+        value = f'{tpdu[1] & 0x3f}' if len(tpdu) == 2 else tpdu[2:2 + 14].hex()
+    return message, source, target, service, value
+
+
+class KNXnetIP:
+    """KNXnet/IP - see the comment above."""
+    event_type = 'knxip'
+    app_protos = ('kip',)
+    fields = ('@kip',)
+
+    def __init__(self):
+        self.records = []
+        self.by_flow = {}        # flow key -> its body
+        self.asked = {}          # (address, port, request service) asked to be answered at -> the asking body
+
+    def _body(self, pkt):
+        body = self.by_flow.get(pkt.flow.key)
+        if body is None:
+            body = self.by_flow[pkt.flow.key] = {'services': {}}
+            self.records.append((pkt.flow, pkt.when, self.event_type, body))
+        return body
+
+    def feed(self, pkt, v):
+        for value in v['@kip']:
+            for service, data in _knxip_frames(_hex(value)):
+                self._frame(pkt, service, data)
+
+    def _frame(self, pkt, service, data):
+        name = _KNXIP_SERVICES.get(service, f'service 0x{service:04x}')
+        body = self._body(pkt)
+        services = body['services']
+        if name not in services and len(services) >= _KNXIP_MAX_LIST:
+            return
+        services[name] = services.get(name, 0) + 1
+        if service in _KNXIP_SECURE:
+            body['secure'] = True
+        if service in _KNXIP_ASKS:
+            body.setdefault('answered', False)
+            self.asked[(pkt.src, str(pkt.sport), service)] = body
+            endpoint = _knxip_hpai(data)
+            if endpoint:
+                self.asked[(*endpoint.rsplit(':', 1), service)] = body
+        if service in _KNXIP_ANSWERS:
+            # Only an answer to what was asked there: a client's port 3671
+            # can see another gateway's connect response after its search
+            asker = self.asked.get((pkt.dst, str(pkt.dport), _KNXIP_ANSWERS[service]))
+            if asker is not None:
+                asker['answered'] = True
+                if asker is not body:
+                    responders = asker.setdefault('responders', [])
+                    if pkt.src not in responders and len(responders) < _KNXIP_MAX_LIST:
+                        responders.append(pkt.src)
+        if service in (0x0202, 0x020c):
+            body.setdefault('device', {}).update(_knxip_dibs(data[8:]))
+        elif service == 0x0204:
+            body.setdefault('device', {}).update(_knxip_dibs(data))
+        elif service == 0x0205 and len(data) >= 18:
+            cri = data[16:16 + data[16]]
+            if len(cri) >= 2:
+                body['connection_type'] = _KNXIP_CONNECTION_TYPES.get(cri[1], f'type {cri[1]}')
+                if cri[1] == 4 and len(cri) >= 3:
+                    body['layer'] = _KNXIP_LAYERS.get(cri[2], f'0x{cri[2]:02x}')
+        elif service == 0x0206 and len(data) >= 2:
+            body['status'] = _KNXIP_STATUS.get(data[1], f'0x{data[1]:02x}')
+            if data[1] == 0:
+                body['channel'] = data[0]
+            crd = data[10:10 + data[10]] if len(data) > 10 else b''
+            if data[1] == 0 and len(crd) >= 4 and crd[1] == 4:
+                body['tunnel_address'] = knx_individual(struct.unpack('!H', crd[2:4])[0])
+        elif service in (0x0420, 0x0310) and len(data) >= 4:
+            self._telegram(body, data[data[0]:])
+        elif service == 0x0530:
+            self._telegram(body, data)
+
+    def _telegram(self, body, data):
+        cemi = _cemi(data)
+        if cemi is None:
+            return
+        message, source, target, service, value = cemi
+        if message == 'L_Data.con':
+            return                       # the gateway confirming a telegram the client just sent - not another
+        if source:
+            sources = body.setdefault('sources', [])
+            if source not in sources and len(sources) < _KNXIP_MAX_LIST:
+                sources.append(source)
+        if service == 'SecureService':
+            body['data_secure'] = True   # KNX Data Secure: the telegram, not the connection, is encrypted
+        if service in ('GroupValue_Write', 'GroupValue_Read'):
+            groups = body.setdefault('group_writes' if service == 'GroupValue_Write' else 'group_reads', {})
+            if target in groups or len(groups) < _KNXIP_MAX_GROUPS:
+                groups[target] = groups.get(target, 0) + 1
+                if value:
+                    body.setdefault('values', {})[target] = value
+        elif service and service != 'SecureService' and not service.startswith(('T_', 'GroupValue')):
+            if service in KNX_PROGRAMMING:
+                programming = body.setdefault('programming', [])
+                if service not in programming:
+                    programming.append(service)
+            entry = f'{service} {target}'.strip()
+            management = body.setdefault('management', [])
+            if entry not in management and len(management) < _KNXIP_MAX_LIST:
+                management.append(entry)
+
+    def finish(self):
+        return self.records
+
+
 # ---------------------------------------------------------------- S7comm
 
 _S7_ROSCTR = {1: 'job', 2: 'ack', 3: 'ack_data', 7: 'userdata'}
@@ -4751,7 +5301,7 @@ def _zabbix_secrets(tree, found, depth=0):
         fields, rows = tree.get('fields'), tree.get('data')
         if isinstance(fields, list) and isinstance(rows, list):
             for i, name in enumerate(fields):
-                if name in _ZABBIX_SECRET_FIELDS:
+                if isinstance(name, str) and name in _ZABBIX_SECRET_FIELDS:
                     n = sum(1 for row in rows if isinstance(row, list) and i < len(row) and row[i] not in ('', None))
                     if n:
                         found[name] = found.get(name, 0) + n
@@ -7248,7 +7798,7 @@ def _pdus(layer):
 
 # Every protocol with records here, from tshark's fields, in the order their
 # fields follow the base fields in tshark's output.
-PROTOCOLS = (LLMNR, NBNS, DHCPv6, Syslog, DTLS, RPC, SOCKS, RADIUS, STUN, CoAP, SLP, IPMI, L2TP, RIP, XDMCP, SSDP, S7comm, Telnet, IEC104, BACnet, GOOSE, Browser, LLDP, CDP, PNDCP, RShell, OpenVPN, WireGuard, TNS, Memcache, FINS, HARTIP, RakNet, TACACS, Synphasor, ECAT, MySQL, TDS, Redis, Zabbix, IRC)
+PROTOCOLS = (LLMNR, NBNS, DHCPv6, Syslog, DTLS, RPC, SOCKS, RADIUS, STUN, CoAP, SLP, IPMI, L2TP, RIP, XDMCP, SSDP, WSDiscovery, KNXnetIP, S7comm, Telnet, IEC104, BACnet, GOOSE, Browser, LLDP, CDP, PNDCP, RShell, OpenVPN, WireGuard, TNS, Memcache, FINS, HARTIP, RakNet, TACACS, Synphasor, ECAT, MySQL, TDS, Redis, Zabbix, IRC)
 # ... and from the structured pass (shark_analyzer._structured_pass): for
 # a protocol whose messages nest, which flat fields can't keep apart
 # (several commands per packet, a token inside a command).
