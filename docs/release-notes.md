@@ -1,5 +1,12 @@
 # Release Notes
 
+## 5.5.0
+
+### Updates
+
+- **CyberChef** is updated to v11.7.0 - newer versions of the libraries
+  it runs on, many of them for known vulnerabilities
+
 ## 5.4.0
 
 ### Protocols from tshark
