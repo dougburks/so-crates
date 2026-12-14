@@ -2460,6 +2460,8 @@
                 s7comm: '#00897b',
                 ssdp: '#7e57c2',
                 wsd: '#5c6bc0',
+                small_service: '#8d6e63',
+                pcp: '#ef6c00',
                 knxip: '#43a047',
                 telnet: '#ffa726',
                 rsh: '#ff8a65',
@@ -4012,6 +4014,12 @@
         // in the click handler - avoids guessing: a label that HAPPENS to
         // collide with something read genuinely doesn't need to worry
         // about it, since only these two call sites ever set it.
+        // htmlRowText for a panel with many optional rows, most records
+        // filling few: a row only for a value (a 0 is one)
+        function htmlRowTextIfSet(label, text, className) {
+            return text === undefined || text === null || text === false || text === '' ? '' : htmlRowText(label, text, className);
+        }
+
         function htmlRowText(label, text, className, style, dynamicField) {
             // A 0 is a value (Modbus write data, a DNP3 address) - only
             // nothing, or false, leaves the row blank
@@ -5474,6 +5482,68 @@
             return html;
         }
 
+        // tshark's echo, daytime, chargen and time records
+        // (shark_protocols.SmallService): one per flow - what was sent, what
+        // came back, and for UDP how many times bigger it came back.
+        function renderSmallServiceDetails(e) {
+            const m = e.small_service || {};
+            const size = n => n !== undefined ? `${n.toLocaleString()} bytes` : '';
+            let html = htmlSection('Small Services Details', COLORS.EVENT.small_service);
+            html += htmlRowTextIfSet('Service', m.service);
+            html += htmlRowTextIfSet('Transport', (m.transport || '').toUpperCase());
+            html += htmlRowTextIfSet('Sent', m.sent, 'mono');
+            html += htmlRowTextIfSet('Requests', m.requests > 1 ? m.requests.toLocaleString() : '');
+            html += htmlRowTextIfSet('Request Size', size(m.request_bytes));
+            html += htmlRowTextIfSet('Answered', m.answered === undefined ? '' : (m.answered ? 'yes' : 'no'));
+            html += htmlRowTextIfSet('Answer', m.answer, 'mono');
+            html += htmlRowTextIfSet('Responses', m.responses > 1 ? m.responses.toLocaleString() : '');
+            html += htmlRowTextIfSet('Response Size', m.responses ? size(m.response_bytes) : '');
+            html += htmlRowTextIfSet('Response Time', m.response_time !== undefined ? `${m.response_time} s` : '');
+            if (m.amplification !== undefined) html += htmlRowTextIfSet('Amplification', `${m.amplification.toLocaleString()}×`);
+            return html;
+        }
+
+        // tshark's NAT-PMP and PCP records (shark_protocols.PortControl): one
+        // per request and its answer - the router's address, a port mapping
+        // asked for and granted - and per router announcement.
+        function renderPcpDetails(e) {
+            const p = e.pcp || {};
+            const size = n => n !== undefined ? `${n.toLocaleString()} bytes` : '';
+            const num = n => n !== undefined ? String(n) : '';
+            let html = htmlSection('NAT-PMP/PCP Details', COLORS.EVENT.pcp);
+            html += htmlRowTextIfSet('Version', p.version);
+            html += htmlRowTextIfSet('Opcode', p.opcode);
+            html += htmlRowTextIfSet('Sent As', p.payload, 'mono');
+            html += htmlRowTextIfSet('Client', p.external_client ? 'outside the LAN (not a private address)' : '');
+            html += htmlRowTextIfSet('Client IP', p.client_ip, 'mono');
+            html += htmlRowTextIfSet('Third Party', p.third_party, 'mono');
+            html += htmlRowTextIfSet('Protocol', p.mapped_protocol);
+            html += htmlRowTextIfSet('Internal Port', num(p.internal_port));
+            html += htmlRowTextIfSet('Requested External Port', p.requested_external_port ? String(p.requested_external_port) : '');
+            html += htmlRowTextIfSet('Requested External Address', p.requested_external_address, 'mono');
+            html += htmlRowTextIfSet('Requested Lifetime', p.requested_lifetime !== undefined ? `${p.requested_lifetime.toLocaleString()} s` : '');
+            html += htmlRowTextIfSet('Delete', p.delete ? 'yes (lifetime 0)' : '');
+            html += htmlRowTextIfSet('Remote Peer', p.remote_peer, 'mono');
+            html += htmlRowTextIfSet('Filters', (p.filters || []).join(', '), 'mono');
+            html += htmlRowTextIfSet('Options', (p.options || []).join(', '));
+            html += htmlRowTextIfSet('Announcement', p.announcement ? 'yes' : '');
+            if (p.answered !== undefined) html += htmlRowTextIfSet('Answered', p.answered ? 'yes' : 'no');
+            html += htmlRowTextIfSet('Result', p.result);
+            html += htmlRowTextIfSet('Answered With', p.response_version);
+            html += htmlRowTextIfSet('External Address', p.external_address, 'mono');
+            html += htmlRowTextIfSet('External Port', num(p.external_port));
+            html += htmlRowTextIfSet('Lifetime', p.lifetime !== undefined ? `${p.lifetime.toLocaleString()} s` : '');
+            html += htmlRowTextIfSet('Mapping Granted', p.mapped ? 'yes' : '');
+            html += htmlRowTextIfSet('Router Epoch', p.epoch !== undefined ? `${p.epoch.toLocaleString()} s` : '');
+            html += htmlRowTextIfSet('Response Options', (p.response_options || []).join(', '));
+            html += htmlRowTextIfSet('Request Size', size(p.request_bytes));
+            html += htmlRowTextIfSet('Response Size', size(p.response_bytes));
+            html += htmlRowTextIfSet('Response Time', p.response_time !== undefined ? `${p.response_time} s` : '');
+            if (p.amplification !== undefined) html += htmlRowTextIfSet('Amplification', `${p.amplification.toLocaleString()}×`);
+            html += htmlRowTextIfSet('Transmissions', p.transmissions > 1 ? p.transmissions.toLocaleString() : '');
+            return html;
+        }
+
         function renderHttpDetails(e) {
             let html = htmlSection('HTTP Details', COLORS.EVENT.http);
             html += htmlRow('Method', `${valueDotSpan(DOT_COLORS.HTTP_METHOD[(e.http?.http_method || '').toUpperCase()])}${escapeHtml(e.http?.http_method || '')}`);
@@ -5849,6 +5919,8 @@
             coap: renderCoapDetails,
             slp: renderSlpDetails,
             wsd: renderWsdDetails,
+            small_service: renderSmallServiceDetails,
+            pcp: renderPcpDetails,
             knxip: renderKnxipDetails,
             ipmi: renderIpmiDetails,
             l2tp: renderL2tpDetails,
@@ -9028,6 +9100,8 @@
             coap: 'CoAP',
             slp: 'SLP',
             wsd: 'WS-Discovery',
+            small_service: 'Small Services',
+            pcp: 'NAT-PMP/PCP',
             knxip: 'KNXnet/IP',
             ipmi: 'IPMI',
             l2tp: 'L2TP',
@@ -10200,6 +10274,10 @@
                     return ['Time', 'Protocol', 'Source IP', 'Source Port', 'Dest IP', 'Dest Port', 'Function', 'Service Type', 'Scopes', 'URL', 'Response', 'Status', 'Version'];
                 case 'wsd':
                     return ['Time', 'Protocol', 'Source IP', 'Source Port', 'Dest IP', 'Dest Port', 'Message', 'Types', 'XAddrs', 'Responders', 'Answered', 'Req Bytes', 'Amplification'];
+                case 'small_service':
+                    return ['Time', 'Protocol', 'Source IP', 'Source Port', 'Dest IP', 'Dest Port', 'Service', 'Sent', 'Answer', 'Answered', 'Req Bytes', 'Resp Bytes', 'Amplification'];
+                case 'pcp':
+                    return ['Time', 'Protocol', 'Source IP', 'Source Port', 'Dest IP', 'Dest Port', 'Version', 'Opcode', 'Internal Port', 'External Port', 'External Address', 'Result', 'Answered'];
                 case 'knxip':
                     return ['Time', 'Protocol', 'Source IP', 'Source Port', 'Dest IP', 'Dest Port', 'Services', 'Device Name', 'KNX Address', 'Status', 'Group Writes', 'Management', 'Answered'];
                 case 'stun':
@@ -10798,6 +10876,8 @@
                 case 'coap':
                 case 'slp':
                 case 'wsd':
+                case 'small_service':
+                case 'pcp':
                 case 'knxip':
                 case 'ipmi':
                 case 'l2tp':
@@ -13448,7 +13528,7 @@
                 // IRC: a connection's
                 case 'Nick': return e.irc?.nick || '';
                 case 'Channels': return (e.irc?.channels || []).join(', ');
-                case 'Sent': return e.irc ? String(e.irc.messages_sent || 0) : '';
+                case 'Sent': return e.irc ? String(e.irc.messages_sent || 0) : (e.small_service?.sent || '');
                 case 'Received': return e.irc ? String(e.irc.messages_received || 0) : '';
                 case 'Bot Commands': return (e.irc?.bot_commands || []).join(', ');
                 case 'Banner': return e.telnet?.banner || '';
@@ -13460,7 +13540,7 @@
                     if (r?.value !== undefined) return String(r.value);
                     return e.opcua_action?.arguments ? e.opcua_action.arguments.join(', ') : '';
                 }
-                case 'Result': return e.iec104?.result || e.bacnet?.result || e.opcua_action?.result || e.mms_action?.result || e.pn_dcp?.result || e.mongodb_action?.result || e.rsh?.result || e.dhcpv6?.status || e.radius?.result || e.stun?.result || e.ipmi?.result || e.l2tp?.stop_result || e.l2tp?.call_result || e.xdmcp?.result || e.tns?.result || e.tns_statement?.result || e.mysql_statement?.result || e.mssql_statement?.result || e.redis_command?.result || e.fins_action?.result || e.hart_ip_action?.result || e.tacacs?.result || '';
+                case 'Result': return e.iec104?.result || e.bacnet?.result || e.opcua_action?.result || e.mms_action?.result || e.pn_dcp?.result || e.mongodb_action?.result || e.rsh?.result || e.dhcpv6?.status || e.radius?.result || e.stun?.result || e.ipmi?.result || e.l2tp?.stop_result || e.l2tp?.call_result || e.xdmcp?.result || e.tns?.result || e.tns_statement?.result || e.mysql_statement?.result || e.mssql_statement?.result || e.redis_command?.result || e.fins_action?.result || e.hart_ip_action?.result || e.tacacs?.result || e.pcp?.result || '';
                 case 'Updates': return e.iec104_point?.updates !== undefined ? String(e.iec104_point.updates) : '';
                 case 'Last Value': { const r = e.iec104_point || e.bacnet_property; return r?.last_value !== undefined ? String(r.last_value) : ''; }
                 // BACnet: an action's, a read/notification summary's, a device's
@@ -13575,10 +13655,17 @@
                     return e.bacnet_device?.device !== undefined ? String(e.bacnet_device.device) : '';
                 }
                 case 'Keys': return ((e.memcache || e.redis || e.zabbix)?.keys || []).join(', ');
-                case 'Req Bytes': return e.memcache ? String(e.memcache.request_bytes || 0) : (e.wsd?.request_bytes !== undefined ? String(e.wsd.request_bytes) : '');
-                case 'Resp Bytes': return e.memcache ? String(e.memcache.response_bytes || 0) : '';
+                case 'Req Bytes': {
+                    if (e.memcache) return String(e.memcache.request_bytes || 0);
+                    const r = e.wsd || e.small_service;
+                    return r?.request_bytes !== undefined ? String(r.request_bytes) : '';
+                }
+                case 'Resp Bytes': {
+                    if (e.memcache) return String(e.memcache.response_bytes || 0);
+                    return e.small_service?.response_bytes !== undefined ? String(e.small_service.response_bytes) : '';
+                }
                 case 'Amplification': {
-                    const r = e.memcache || e.wsd;
+                    const r = e.memcache || e.wsd || e.small_service;
                     return r?.amplification !== undefined ? String(r.amplification) : '';
                 }
                 // WS-Discovery: what a Probe asked for or a device announced,
@@ -13586,6 +13673,13 @@
                 case 'Types': return (e.wsd?.types || []).join(', ');
                 case 'XAddrs': return (e.wsd?.xaddrs || []).join(', ');
                 case 'Responders': return (e.wsd?.responders || []).join(', ');
+                // Small services: what came back (daytime's, time's clock)
+                case 'Answer': return e.small_service?.answer || '';
+                // NAT-PMP/PCP: the mapping asked for and granted, and the
+                // router's public address
+                case 'Internal Port': return e.pcp?.internal_port !== undefined ? String(e.pcp.internal_port) : '';
+                case 'External Port': return e.pcp?.external_port !== undefined ? String(e.pcp.external_port) : '';
+                case 'External Address': return e.pcp?.external_address || '';
                 // KNXnet/IP: a flow's services, the gateway's description of
                 // itself, the group addresses written and the programming sent
                 case 'Services': return Object.keys(e.knxip?.services || {}).join(', ');
@@ -13684,6 +13778,7 @@
                 case 'Display Address': return (e.xdmcp?.display_addresses || [])[0] || '';
                 case 'Authorization': return (e.xdmcp?.authorization_names || []).join(', ');
                 case 'Version': {
+                    if (e.pcp) return e.pcp.version || '';
                     if (e.event_type === 'ntp') return e.ntp?.version !== undefined ? String(e.ntp.version) : '';
                     if (e.dtls) return e.dtls.version || '';
                     if (e.openvpn) return e.openvpn.version || '';
@@ -13824,6 +13919,7 @@
                 }
                 case 'Client': return e.mysql ? (e.mysql.client || '') : (e.krb5?.cname || '');
                 case 'Service': {
+                    if (e.small_service) return e.small_service.service || '';
                     if (e.event_type === 'nbns') return e.nbns?.service || '';
                     if (e.event_type === 'bacnet') return e.bacnet?.service || '';
                     if (e.event_type === 'bacnet_property') return e.bacnet_property?.service || '';
@@ -13890,7 +13986,7 @@
                 case 'Event': return e.anomaly?.event || '';
                 case 'Layer': return e.anomaly?.layer || '';
                 case 'Answered': {
-                    const asked = e.wsd || e.knxip;
+                    const asked = e.wsd || e.knxip || e.small_service || e.pcp;
                     if (asked) return asked.answered === undefined ? '' : (asked.answered ? 'yes' : 'no');
                     const r = e.mongodb || e.memcache || e.fins || e.hart_ip || e.raknet || e.ecat || e.redis || e.zabbix;
                     return r ? (r.answered ? 'yes' : 'no') : e.shark?.answered || '';
@@ -13899,6 +13995,7 @@
                 case 'Stratum': return e.ntp?.stratum !== undefined ? String(e.ntp.stratum) : '';
                 case 'Reference ID': return e.ntp?.reference_id || '';
                 case 'Opcode': {
+                    if (e.pcp) return e.pcp.opcode || '';
                     if (e.event_type === 'arp') return e.arp?.opcode || '';
                     if (e.event_type === 'nbns') return e.nbns?.opcode || '';
                     return e.websocket?.opcode || '';

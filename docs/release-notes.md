@@ -2,6 +2,24 @@
 
 ## 5.5.0
 
+### Protocols from tshark
+
+- **Small services** - echo, daytime, chargen and time, over TCP and
+  UDP: a record for each flow with what was sent, what came back (a
+  daytime or time server's clock), the bytes each way and, over UDP, the
+  amplification. Internet scanners probe all four for reflectors. These
+  were connection cards before
+- **NAT-PMP and PCP** - a record for each request to a router and its
+  answer: its public address, the port mapping asked for and the one
+  granted, the result, and whether the client was outside the LAN. A
+  router announcing its address is recorded too, and so is junk sent to
+  the port. These were connection cards before
+- **Findings** - a NAT-PMP or PCP port mapping granted to a client
+  outside the LAN is high; a small service answering over UDP (a
+  reflector), and NAT-PMP or PCP answering a client outside the LAN, are
+  medium; a port mapping opened for a LAN host, and a small service
+  answering over TCP, are low
+
 ### Updates
 
 - **CyberChef** is updated to v11.7.0 - newer versions of the libraries

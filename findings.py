@@ -80,6 +80,13 @@ def _list(values, limit=3):
     return ', '.join(str(v) for v in values[:limit]) + more
 
 
+def _pcp_mapping(b):
+    """A NAT-PMP or PCP mapping as 'TCP 3389 -> 203.0.113.5:3389 for 600 s'."""
+    external = f"{b['external_address']}:{b.get('external_port')}" if b.get('external_address') else b.get('external_port')
+    return _join(b.get('mapped_protocol'), b.get('internal_port'), ('->', external),
+                 ('for', f"{b['lifetime']:,} s" if b.get('lifetime') else ''))
+
+
 _TNS_ACCOUNT = ('CREATE USER', 'ALTER USER', 'DROP USER', 'GRANT', 'CREATE ROLE', 'ALTER ROLE', 'DROP ROLE')
 _MYSQL_ACCOUNT = ('CREATE USER', 'ALTER USER', 'DROP USER', 'RENAME USER', 'GRANT', 'SET', 'CREATE ROLE', 'DROP ROLE')
 _MYSQL_WRITES = ('INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'REVOKE', 'RENAME', 'LOAD')
@@ -347,6 +354,13 @@ RULES = (
          "A memcached server answered over UDP - the amplifier of the 2018 attacks (CVE-2018-1000115): a "
          "request's source address forged, its reply goes to the victim, up to thousands of times larger. "
          'Turn UDP off (-U 0) or keep the port off the internet.'),
+    Rule('pcp_external_mapping', 'high', 'pcp', 'NAT-PMP/PCP port mapping granted to a client outside the LAN',
+         f"{_j('pcp', 'mapped')} = 1 AND {_j('pcp', 'external_client')} = 1",
+         lambda b: _join(b.get('version'), _pcp_mapping(b)),
+         'NAT-PMP and PCP are meant to answer only the LAN. A router that opened a port for a client that '
+         "isn't on a private address lets anyone on the internet open ports through it - into the router "
+         'itself, or onward to hosts behind it (Rapid7 found 1.2 million such routers in 2014). Turn NAT-PMP '
+         'and PCP off on the WAN side, or altogether.'),
     Rule('memcache_flush', 'high', 'memcache', 'memcached flushed or shut down',
          f"({_j('memcache', 'commands.flush_all')} IS NOT NULL OR {_j('memcache', 'commands.shutdown')} IS NOT NULL)",
          lambda b: _join(_list([c for c in ('flush_all', 'shutdown') if c in (b.get('commands') or {})]),
@@ -648,6 +662,21 @@ RULES = (
          "reflector: with the request's source address forged, its larger reply goes to the victim, as in the "
          '2019 attacks. Keep UDP 3702 off the internet.'),
 
+    Rule('small_service_reflector', 'medium', 'small_service', 'echo, chargen, daytime or time answering over UDP',
+         f"{_j('small_service', 'amplification')} IS NOT NULL",
+         lambda b: _join(b.get('service'), ('-', f"{b['amplification']:g}x"),
+                         f"({b.get('response_bytes') or 0:,} bytes back for {b.get('request_bytes') or 0:,})"),
+         "The old small services (RFC 862-868) are reflectors over UDP: with the request's source address "
+         'forged, the answer goes to the victim - chargen\'s hundreds of times larger, and two echo or chargen '
+         "services aimed at each other loop forever. Nothing modern needs them: turn them off (Cisco's "
+         '"service udp-small-servers", Windows\' Simple TCP/IP Services).'),
+    Rule('pcp_exposed', 'medium', 'pcp', 'NAT-PMP/PCP answering a client outside the LAN',
+         f"{_j('pcp', 'external_client')} = 1 AND {_j('pcp', 'answered')} = 1 AND {_j('pcp', 'mapped')} IS NULL",
+         lambda b: _join(b.get('version'), b.get('opcode'), ('-', b.get('result')),
+                         ('- external address', b.get('external_address'))),
+         'NAT-PMP and PCP are meant to answer only the LAN. A router answering a client on the internet '
+         'tells anyone its public address, can be used as a small reflector, and may open ports for them - '
+         'how internet scanners find such routers.'),
     Rule('knxip_open_connection', 'medium', 'knxip', 'KNXnet/IP connection accepted without KNX IP Secure',
          f"{_j('knxip', 'status')} = 'accepted' AND {_j('knxip', 'secure')} IS NULL",
          lambda b: _join(b.get('connection_type'), ('as', b.get('tunnel_address')),
@@ -810,6 +839,17 @@ RULES = (
          lambda b: _join(b.get('payload'), ('-', 'answered' if b.get('answered') else 'no answer')),
          'How internet scanners look for WS-Discovery reflectors: a few bytes of broken XML that many '
          'devices answer with a much larger SOAP fault.'),
+    Rule('pcp_mapping', 'low', 'pcp', 'NAT-PMP/PCP port mapping opened',
+         f"{_j('pcp', 'mapped')} = 1 AND {_j('pcp', 'external_client')} IS NULL",
+         lambda b: _join(b.get('version'), _pcp_mapping(b)),
+         'A port opened through the router to a LAN host, at its own request - routine for games, '
+         'BitTorrent and VoIP; from a host that has no reason to accept connections from the internet, or '
+         'for a port like 3389, 445 or 22, how malware makes a way in.'),
+    Rule('small_service_answered', 'low', 'small_service', 'echo, chargen, daytime or time answering over TCP',
+         f"{_j('small_service', 'transport')} = 'tcp' AND {_j('small_service', 'answered')} = 1",
+         lambda b: _join(b.get('service'), ('-', (b.get('answer') or '')[:60])),
+         'A legacy small service still running - harmless over TCP itself, but a sign of an old or '
+         'unhardened device (its UDP twin is usually on too).'),
     Rule('coap_discovery', 'low', 'coap', 'CoAP resources listed',
          f"{_j('coap', 'resources')} IS NOT NULL",
          lambda b: _list(b.get('resources')),
