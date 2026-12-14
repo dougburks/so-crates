@@ -7567,10 +7567,13 @@ class TestDockerfile(unittest.TestCase):
                       'Dockerfile must install python3-venv package')
         self.assertIn('python3 -m venv /usr/local/lib/zircolite-venv', content,
                       'Dockerfile must create a zircolite virtual environment')
-        self.assertIn('/usr/local/lib/zircolite-venv/bin/pip install', content,
+        self.assertIn('VIRTUAL_ENV=/usr/local/lib/zircolite-venv', content,
                       'Dockerfile must install Zircolite deps into the venv')
-        self.assertIn('requirements.txt', content,
-                      'Dockerfile must install Zircolite requirements.txt')
+        self.assertIn('pdm sync --prod', content,
+                      "Dockerfile must install Zircolite's locked dependencies (pdm.lock) with PDM")
+        self.assertIn("select_flatten_kernel('cython')", content,
+                      "the build must check Zircolite's native kernel loads, not fall back to Python")
+        self.assertIn('ZIRCOLITE_REQUIRE_NATIVE=1', content)
 
     def test_dockerfile_copies_socrates_files(self):
         """Dockerfile must copy every top-level .py module the app actually
@@ -7770,13 +7773,15 @@ class TestDockerfile(unittest.TestCase):
 
     def test_pip_removed_from_zircolite_venv(self):
         """pip is only needed to build the venv - it's uninstalled in the
-        builder stage, after the requirements install, so the final image
-        doesn't carry it."""
+        builder stage, after PDM installs the dependencies, so the final
+        image doesn't carry it; PDM's own venv is in /tmp and removed."""
         with open(DOCKERFILE, 'r') as f:
             content = f.read()
-        install = content.index('/usr/local/lib/zircolite-venv/bin/pip install')
+        install = content.index('pdm sync --prod')
         uninstall = content.index('/usr/local/lib/zircolite-venv/bin/pip uninstall -y pip')
         self.assertLess(install, uninstall)
+        self.assertIn('rm -rf /tmp/pdm ', content)
+        self.assertNotIn('/tmp/pdm', self._dockerfile_final_stage())
 
     def test_cyberchef_baked_from_resources_builder(self):
         """The bundled CyberChef is downloaded by the shared

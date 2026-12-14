@@ -24,6 +24,18 @@
 
 - **CyberChef** is updated to v11.7.0 - newer versions of the libraries
   it runs on, many of them for known vulnerabilities
+- **Zircolite** is updated from v3.7.1 to v4.11.0, and finds more in
+  logs: on 278 attack-sample Windows logs, Sigma Alerts rose from 900 to
+  1,542 - none lost, and the same events imported. It no longer misses
+  detections behind negated Sigma filters, matches empty values as
+  written, and fixes security issues reachable from a log's content.
+  Some of a log's field names change: an EVTX event's own `ProcessID` and
+  `ThreadID` are now `Execution_ProcessID` and `Execution_ThreadID`
+  (Sysmon's `ProcessId` keeps its own), and auditd's IDs are lowercase,
+  with their names in fields such as `UIDEnriched`. Its analysis of a
+  ruleset is kept in the data directory (`zircolite-cache/`), so each
+  log after the first starts about two seconds sooner. The container
+  image grows by about 70 MB
 
 ## 5.4.0
 

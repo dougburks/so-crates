@@ -46,8 +46,9 @@ SHARK_RUN_TIMEOUT = 1800                   # 30 minutes max for one tshark run -
 STALE_TMP_SECONDS = 2 * 3600               # what a dead server left in /tmp is removed at startup once this old (storage.cleanup_stale_tmp) - well past the longest anything there lives, a tshark run's folder (SHARK_RUN_TIMEOUT, plus the 10 minutes the build gets after it)
 
 # Sigma / Zircolite
-ZIRCOLITE_VERSION = '3.7.1'
+ZIRCOLITE_VERSION = '4.11.0'
 SIGMA_RULES_SUBDIR = 'sigma-rules'
+ZIRCOLITE_CACHE_SUBDIR = 'zircolite-cache'  # Zircolite's analysis of a ruleset's SQL, kept between runs (~2 s off each log analysis); its own default is under $HOME, which the container's user can't write
 
 # Rules freshness
 # Zircolite-Rules-v2 and Emerging Threats Open both ship (roughly) daily;

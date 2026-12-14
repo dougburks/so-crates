@@ -15,13 +15,15 @@
     show_protocol_decode_alerts.json  # Whether Suricata's built-in decoder rules stay active
     disable.conf
     cache/                 # Suricata's compiled-rule cache (cache/sgh/), so later runs load rules faster
-  zircolite/               # Optional: the `zircolite`/`zircolite.py` command on PATH (installed via pip,
-                           # or baked into the Docker image at build time) is used first; a pre-existing
+  zircolite/               # Optional: the `zircolite`/`zircolite.py` command on PATH (installed from its
+                           # repository, or baked into the Docker image at build time) is used first; a pre-existing
                            # zircolite.py copy here is only a fallback if nothing is found on PATH - never
                            # auto-cloned at runtime
   sigma-rules/
     windows.json           # Pre-compiled Sigma rules for Windows logs
     linux.json             # Pre-compiled Sigma rules for Linux logs
+  zircolite-cache/         # Zircolite's analysis of each ruleset's SQL between runs (ZIRCOLITE_CACHE_DIR,
+                           # set by sigma_analyzer.run_sigma_pipeline - its own default is under $HOME)
   yara-rules/              # Downloaded/baked-in YARA rules
   upload-tmp/              # Streaming-upload scratch space; swept on startup (see storage.cleanup_upload_tmp_dir)
   shark_settings.json      # The Settings switch for whether tshark runs (absent means on; shark_analyzer.SHARK_SETTINGS)

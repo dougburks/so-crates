@@ -3,11 +3,12 @@ FROM debian:13-slim AS zircolite-builder
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Build-only stage: compiles the Zircolite venv (evtx/orjson have Rust
-# extensions, lxml has a C extension) so the Rust toolchain, build-essential,
-# dev headers, and git never need to exist in the final runtime image. pip
-# itself (~12MB) is uninstalled from the venv once the requirements are in -
-# nothing imports it at runtime, and the image never installs packages
-# after build time.
+# extensions, lxml has a C extension - wheels on amd64 and arm64 today, the
+# toolchains are the fallback) and Zircolite's own native flattening kernel
+# (Cython), so the Rust toolchain, build-essential, dev headers, git and PDM
+# never need to exist in the final runtime image. pip itself (~12MB) is
+# uninstalled from the venv once the dependencies are in - nothing imports
+# it at runtime, and the image never installs packages after build time.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     git \
@@ -21,21 +22,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxslt1-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN git clone --depth 1 --branch v3.7.1 \
+# Zircolite 4 installs with PDM from its own lock file (pdm.lock - every
+# dependency pinned), not pip and a requirements.txt. PDM gets a venv of its
+# own in /tmp, so it never lands in the one the final stage copies. Installing
+# the project compiles the flattening kernel beside its source
+# (zircolite/_flatten_native.*.so); ZIRCOLITE_REQUIRE_NATIVE=1 fails the build
+# rather than silently falling back to the slower Python kernel, and the
+# select_flatten_kernel('cython') check confirms the venv's Python loads it.
+RUN git clone --depth 1 --branch v4.11.0 \
     https://github.com/wagga40/Zircolite.git /usr/local/lib/zircolite && \
     rm -rf /usr/local/lib/zircolite/.git && \
+    python3 -m venv /tmp/pdm && \
+    /tmp/pdm/bin/pip install --no-cache-dir pdm==2.29.8 && \
     python3 -m venv /usr/local/lib/zircolite-venv && \
-    /usr/local/lib/zircolite-venv/bin/pip install --no-cache-dir \
-    -r /usr/local/lib/zircolite/requirements.txt && \
+    cd /usr/local/lib/zircolite && \
+    VIRTUAL_ENV=/usr/local/lib/zircolite-venv PDM_CHECK_UPDATE=false ZIRCOLITE_REQUIRE_NATIVE=1 \
+    /tmp/pdm/bin/pdm sync --prod && \
+    /usr/local/lib/zircolite-venv/bin/python3 -c "from zircolite.streaming import select_flatten_kernel; select_flatten_kernel('cython')" && \
     /usr/local/lib/zircolite-venv/bin/pip uninstall -y pip && \
-    rm -rf /usr/local/lib/zircolite/rules /usr/local/lib/zircolite/gui \
+    rm -rf /tmp/pdm /root/.cache /usr/local/lib/zircolite/build \
+    /usr/local/lib/zircolite/rules /usr/local/lib/zircolite/gui \
     /usr/local/lib/zircolite/pics /usr/local/lib/zircolite/tests \
     /usr/local/lib/zircolite/docs /usr/local/lib/zircolite/templates \
     /usr/local/lib/zircolite/tools /usr/local/lib/zircolite/README.md \
-    /usr/local/lib/zircolite/LICENSE /usr/local/lib/zircolite/CODE_OF_CONDUCT.md \
+    /usr/local/lib/zircolite/CODE_OF_CONDUCT.md /usr/local/lib/zircolite/CONTRIBUTING.md \
     /usr/local/lib/zircolite/SECURITY.md /usr/local/lib/zircolite/Zircolite.spec \
     /usr/local/lib/zircolite/Taskfile.yml /usr/local/lib/zircolite/Dockerfile \
-    /usr/local/lib/zircolite/pytest.ini /usr/local/lib/zircolite/requirements.txt
+    /usr/local/lib/zircolite/pytest.ini /usr/local/lib/zircolite/pdm.lock \
+    /usr/local/lib/zircolite/.pdm-python
 
 
 FROM debian:13-slim AS resources-builder

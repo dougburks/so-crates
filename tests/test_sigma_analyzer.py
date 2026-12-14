@@ -515,5 +515,39 @@ class TestRunSigmaPipelineNeverAllowsNetworkRefresh(unittest.TestCase):
         mock_setup.assert_called_once_with(tmpdir, network_allowed=False)
 
 
+class TestZircoliteCacheDir(unittest.TestCase):
+    """Zircolite 4 keeps its analysis of a ruleset between runs, by default
+    under $HOME - which the container's user can't write. The pipeline
+    points it into the data directory instead."""
+
+    def _run(self, **kw):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rules = os.path.join(tmpdir, 'rules.json')
+            open(rules, 'w').close()
+            done = unittest.mock.Mock(returncode=0)
+            with unittest.mock.patch('sigma_analyzer._zircolite_cmd', return_value='/z/zircolite.py'), \
+                    unittest.mock.patch('sigma_analyzer._zircolite_config', return_value='/z/config.yaml'), \
+                    unittest.mock.patch('sigma_analyzer.subprocess.run', return_value=done) as run:
+                sigma_analyzer.run_zircolite(os.path.join(tmpdir, 'x.evtx'), rules,
+                                             os.path.join(tmpdir, 'out.json'), **kw)
+            return run.call_args.kwargs['env']
+
+    def test_cache_dir_reaches_zircolite(self):
+        env = self._run(cache_dir='/data/zircolite-cache')
+        self.assertEqual(env['ZIRCOLITE_CACHE_DIR'], '/data/zircolite-cache')
+        self.assertEqual(env.get('PATH'), os.environ.get('PATH'), 'the rest of the environment is kept')
+
+    def test_no_cache_dir_leaves_the_environment_alone(self):
+        self.assertIsNone(self._run())
+
+    @unittest.mock.patch('sigma_analyzer.run_zircolite', return_value=(False, None))
+    @unittest.mock.patch('sigma_analyzer.setup_sigma_rules', return_value={'windows': '/r/windows.json'})
+    @unittest.mock.patch('sigma_analyzer.is_zircolite_available', return_value=True)
+    def test_pipeline_uses_the_data_directory(self, _available, _setup, run):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sigma_analyzer.run_sigma_pipeline(tmpdir, os.path.join(tmpdir, 'events.evtx'), data_dir='/data')
+        self.assertEqual(run.call_args.kwargs['cache_dir'], os.path.join('/data', 'zircolite-cache'))
+
+
 if __name__ == '__main__':
     unittest.main()
