@@ -486,6 +486,47 @@ def run_yara_pipeline(dir_path, data_dir=None):
     return True
 
 
+def describe_file(file_path):
+    """A file's hashes and metadata - none of it needs YARA.
+
+    Returns a tuple: (sha256, md5, sha1, metadata), metadata from
+    file_analyzer.analyze_file.
+    """
+    sha256 = hashlib.sha256()
+    md5 = hashlib.md5()
+    sha1 = hashlib.sha1()
+    with open(file_path, 'rb') as f:
+        for chunk in iter(lambda: f.read(config.HASH_CHUNK_SIZE), b''):
+            sha256.update(chunk)
+            md5.update(chunk)
+            sha1.update(chunk)
+    return sha256.hexdigest(), md5.hexdigest(), sha1.hexdigest(), analyze_file(file_path)
+
+
+def match_single_file(file_path, rules_file, file_sha256, failures=None):
+    """Run YARA on a single file: its matches (same format as run_yara_scan),
+    each carrying the file's SHA256."""
+    # Write file list for --scan-list
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as list_file:
+        list_file.write(file_path + '\n')
+        list_path = list_file.name
+
+    try:
+        def dedup_and_fix(m):
+            m['sha256'] = file_sha256
+            return (m['rule_name'], file_sha256)
+
+        return _dedup_matches(
+            _run_yara_with_index(rules_file, list_path, known_paths=[file_path], failures=failures),
+            key_fn=dedup_and_fix
+        )
+    finally:
+        try:
+            os.unlink(list_path)
+        except OSError:
+            pass
+
+
 def scan_single_file(file_path, rules_file, failures=None):
     """Run YARA on a single arbitrary file and return match results with hashes and metadata.
 
@@ -498,44 +539,8 @@ def scan_single_file(file_path, rules_file, failures=None):
     """
     if not os.path.isfile(file_path):
         return [], '', '', '', {}
-
-    # Compute hashes
-    sha256 = hashlib.sha256()
-    md5 = hashlib.md5()
-    sha1 = hashlib.sha1()
-    with open(file_path, 'rb') as f:
-        for chunk in iter(lambda: f.read(config.HASH_CHUNK_SIZE), b''):
-            sha256.update(chunk)
-            md5.update(chunk)
-            sha1.update(chunk)
-
-    file_sha256 = sha256.hexdigest()
-    file_md5 = md5.hexdigest()
-    file_sha1 = sha1.hexdigest()
-
-    # Extract metadata
-    metadata = analyze_file(file_path)
-
-    # Write file list for --scan-list
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as list_file:
-        list_file.write(file_path + '\n')
-        list_path = list_file.name
-
-    try:
-        def dedup_and_fix(m):
-            m['sha256'] = file_sha256
-            return (m['rule_name'], file_sha256)
-
-        matches = _dedup_matches(
-            _run_yara_with_index(rules_file, list_path, known_paths=[file_path], failures=failures),
-            key_fn=dedup_and_fix
-        )
-        return matches, file_sha256, file_md5, file_sha1, metadata
-    finally:
-        try:
-            os.unlink(list_path)
-        except OSError:
-            pass
+    sha256, md5, sha1, metadata = describe_file(file_path)
+    return match_single_file(file_path, rules_file, sha256, failures), sha256, md5, sha1, metadata
 
 
 def analyze_standalone_file(dir_path, file_path, data_dir):
@@ -549,15 +554,16 @@ def analyze_standalone_file(dir_path, file_path, data_dir):
     already cached/baked-in, however old."""
     rules_file = setup_yara_rules(data_dir, network_allowed=False)
     db_file = os.path.join(dir_path, 'events.db')
+    # The hashes and metadata first: none of it needs YARA, so a missing
+    # yara or ruleset, or a scan that fails, costs only the matches
+    sha256, md5, sha1, metadata = describe_file(file_path)
+    matches = []
     if rules_file and check_yara_executable():
         try:
             failures = []
-            matches, sha256, md5, sha1, metadata = scan_single_file(file_path, rules_file, failures)
-            create_file_analysis_db(db_file, file_path, matches, md5, sha1, sha256, metadata=metadata)
+            matches = match_single_file(file_path, rules_file, sha256, failures)
             for reason in failures:
                 add_analysis_warning(dir_path, f'The YARA scan failed - File Alerts may be missing: {reason}')
         except Exception as e:
             add_analysis_warning(dir_path, f'The YARA scan failed - File Alerts may be missing: {e}')
-            create_file_analysis_db(db_file, file_path, [], '', '', '')
-    else:
-        create_file_analysis_db(db_file, file_path, [], '', '', '')
+    create_file_analysis_db(db_file, file_path, matches, md5, sha1, sha256, metadata=metadata)

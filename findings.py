@@ -663,8 +663,10 @@ RULES = (
          '2019 attacks. Keep UDP 3702 off the internet.'),
 
     Rule('small_service_reflector', 'medium', 'small_service', 'echo, chargen, daytime or time answering over UDP',
-         f"{_j('small_service', 'amplification')} IS NOT NULL",
-         lambda b: _join(b.get('service'), ('-', f"{b['amplification']:g}x"),
+         f"{_j('small_service', 'transport')} = 'udp' AND {_j('small_service', 'answered')} = 1",
+         # (an empty request - RFC 868's UDP time query - has no amplification ratio)
+         lambda b: _join(b.get('service'),
+                         ('-', f"{b['amplification']:g}x" if b.get('amplification') is not None else None),
                          f"({b.get('response_bytes') or 0:,} bytes back for {b.get('request_bytes') or 0:,})"),
          "The old small services (RFC 862-868) are reflectors over UDP: with the request's source address "
          'forged, the answer goes to the victim - chargen\'s hundreds of times larger, and two echo or chargen '

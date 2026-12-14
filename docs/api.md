@@ -9,8 +9,8 @@ All endpoints return `Content-Type: application/json` unless noted. Errors retur
 These apply to every request, before any endpoint-specific checks:
 
 - **Host header:** a DNS name other than `localhost` or a `*.localhost` name is rejected with `403` unless it's allowed by the `ALLOWED_HOSTS` environment variable (see [Configuration](configuration.md)); IP literals always work, as does a request with no Host header (curl, scripts)
-- **Cross-site POSTs:** a POST whose `Origin` names an untrusted host, or whose `Sec-Fetch-Site` is `cross-site`, is rejected with `403`
-- **JSON bodies:** every POST endpoint that takes a JSON body - all of them except `/api/upload` (multipart) and `/api/csp-report` - requires `Content-Type: application/json` (`415` otherwise) and a JSON object body of at most 1 MB (`MAX_REQUEST_BODY_SIZE`) - `/api/custom-rules` takes up to about 2 MB, so 1 MB of rules still fits once JSON-escaped
+- **Cross-site POSTs:** a POST whose `Origin` names an untrusted host or is `null`, or whose `Sec-Fetch-Site` is `cross-site`, is rejected with `403`
+- **JSON bodies:** every POST endpoint that takes a JSON body - all of them except `/api/upload` (multipart) and `/api/csp-report` - requires `Content-Type: application/json` (`415` otherwise) and a JSON object body of at most 1 MB (`MAX_REQUEST_BODY_SIZE`) - `/api/custom-rules` takes up to about 2 MB, so 1 MB of rules still fits once JSON-escaped. A body over the limit, not valid JSON, or not an object gets `400`
 - **Methods:** only GET and POST are served. `HEAD` returns `405` with `Allow: GET, POST` and no body; other methods return `501`
 - **Unknown paths** return `404` with a JSON error - except a missing file under `/socrates.html`, `/static/*` or `/cyberchef/*`, which gets the HTTP server's own HTML `404` page
 
@@ -71,14 +71,14 @@ Tells the frontend whether the "Sync theme to OhMyDebn theme" toggle could ever 
 
 ### `GET /api/events`
 
-Returns event data from the analysis's events.db (Suricata's eve.json events, imported).
+Returns events from the analysis's events.db - Suricata's eve.json, the records tshark adds, or a log, email or file analysis's events.
 
 **Query Parameters:**
 
 | Parameter | Required | Default | Description |
 |---|---|---|---|
 | `md5` | Yes | - | MD5 hash of a historical analysis (`400` if omitted) |
-| `type` | No | all | Filter by event type - any `event_type` Suricata's eve.json can produce (see [Event Types](architecture/event-types.md)), plus the app's own synthetic types (`filealerts`, `log`, `protocol_decode`, and `email`/`link` in an email analysis). Sigma alerts live in their own table and are served by `GET /api/sigma-alerts`, not here. |
+| `type` | No | all | Filter by event type - any `event_type` Suricata's eve.json can produce (see [Event Types](architecture/event-types.md)), plus the app's own synthetic types (`filealerts`, `log`, `protocol_decode`, and `email`/`link` in an email analysis) and the types tshark adds to a PCAP analysis (`GET /api/stats`'s `tshark_types`). With no `type`, tshark's connection rows (`conn_*`) are left out, since Suricata's flow rows already list them. Sigma alerts live in their own table and are served by `GET /api/sigma-alerts`, not here. |
 | `q` | No | none | Full-text search query (searches all event JSON). Multiple `q` params AND together. |
 | `offset` | No | `0` | Pagination offset. A non-integer `offset` or `limit` returns an empty list (`200`), not an error |
 | `limit` | No | `1000` | Max events to return (capped at `MAX_QUERY_LIMIT`, 100,000 by default - see `GET /api/limits`) |
@@ -103,7 +103,7 @@ GET /api/events?md5=<hash>&q=tcp&q=80          # AND: events containing both "tc
 
 ### `GET /api/stats`
 
-Returns event-type counts for the current or specified analysis.
+Returns event-type counts for the specified analysis.
 
 **Query Parameters:**
 
@@ -155,7 +155,7 @@ Returns the analysis's findings: what its protocol records show is worth a look 
 
 **Response:** `{"rules": [{"id", "title", "severity", "event_type", "why", "count", "groups"}], "findings": [{"rule", "severity", "title", "detail", "event", "count", "sources", "first", "last"}]}` - only the rules that matched. A rule's matches are grouped: the records with the same `detail` on the same server (`dest_ip` and `dest_port`) are one finding, whose `event` is the first of them, `count` how many there are, `sources` how many source hosts they came from, and `first` and `last` their earliest and latest times. `severity` is `high`, `medium` or `low`; `findings` are in the rules' order (most severe first), then by time, at most 500 per rule. A rule's `count` (its records) is always the full number, and `groups` the number of findings it makes - of its first 100,000 records, for a rule with more. Given `rule` (and the rest), `findings` holds that finding's records instead, one each with a `count` of 1, oldest first, at most 500, and the rule's `count` says how many there are (among its first 100,000 records), with no `groups`. `event` is a record as `GET /api/events` returns it. A `detail` never has a password in it, even when the record does.
 
-**Errors:** `400` for an invalid MD5, or a `dest_port` that isn't a number.
+**Errors:** `400` for an invalid MD5, or - with `rule` - a `dest_port` that isn't a number.
 
 ---
 
@@ -185,18 +185,6 @@ Returns the live/last-run state of each ruleset's update job, polled by the Rule
 
 ---
 
-### `POST /api/update-rules`
-
-Starts an update for one ruleset, or all three. Triggered by the Rules modal's per-ruleset "Update" buttons and its "Update All" button.
-
-**Request body:** `{"ruleset": "suricata"|"yara"|"sigma"|"all"}` - plus two optional Suricata-only fields (ignored for the other rulesets even under `"all"`): `sources`, a list of Suricata rule-source slugs to enable (validated against `SURICATA_RULE_SOURCES`), and `showProtocolDecodeAlerts`, a boolean. `sources` may also include `"custom"`, which turns the saved custom rules on - leaving it out of a `sources` list turns them off (they stay saved); omitting `sources` leaves them as they are.
-
-**Response:** `{"status": "started"}`
-
-**Errors:** `400` if `ruleset` isn't one of the four allowed values, if `sources` isn't a list of strings or names an unknown slug, or if `showProtocolDecodeAlerts` isn't a boolean. `409` ("Rule update already in progress") if the targeted ruleset (or, for `"all"`, any one of the three) is already running.
-
----
-
 ### `GET /api/custom-rules`
 
 The custom Suricata rules, for the Rules modal's editor.
@@ -205,31 +193,6 @@ The custom Suricata rules, for the Rules modal's editor.
 
 ---
 
-### `POST /api/etpro-code`
-
-Saves the Emerging Threats Pro access code, used to download the `et/pro` source, or with an empty code removes it - which also turns ET Pro off, deletes its downloaded rules, and puts ET Open back if it's enabled. Saving doesn't download anything: the next `POST /api/update-rules` with `et/pro` in `sources` does (the Rules modal starts one straight after).
-
-**Request body:** `{"code": <string>}` - 8 to 64 letters and digits (surrounding spaces are trimmed), or `""` to remove it
-
-**Response:** `{"codeSet": <boolean>, "codeHint": <last 4 characters or null>, "warnings": [<string>, ...]}` - the code itself is never sent back
-
-**Errors:** `400` if `code` isn't a string or isn't 8-64 letters and digits, `409` while a Suricata rules update is running, `415` without `Content-Type: application/json`.
-
----
-
-### `POST /api/custom-rules`
-
-Checks custom Suricata rules and, only if every rule passes, saves them and turns them on for the next analysis. Empty text deletes them.
-
-**Request body:** `{"rules": <text>}`
-
-The checks, in order (each stops the save): at most 1 MB and 5,000 rules, and no control character but tabs and line breaks (Windows line endings are fine); then, together, no rule indented with a space or tab (Suricata skips the line), no `dataset`, `datarep`, `iprep`, `lua`, `luajit`, `luaxform`, `filemd5`, `filesha1` or `filesha256` in any rule, and every rule's `sid` present, in 1000000-1999999, and used once; then `suricata -T` over the rules alone.
-
-**Response:** `{"saved": true, "count": <number>}`
-
-**Errors:** `400` `{"error": "The rules were not saved", "problems": [{"line": <number or null>, "message": <string>}, ...]}` when a check fails - nothing is written; `line` is `null` for a problem with the whole text. `400` if `rules` isn't a string, `415` without `Content-Type: application/json`, `403` when the server runs with `ALLOW_CUSTOM_RULES=false`.
-
----
 
 ### `GET /api/sankey-data`
 
@@ -250,7 +213,7 @@ Returns a pre-aggregated `{nodes, links}` Sankey diagram (Source IP → Dest IP 
 ```
 Each column is capped to the top 50 nodes by event count; the remainder is bucketed into a synthetic `Other` node per column so the response size doesn't grow with the dataset. `column` is `0` (Source IP), `1` (Dest IP), or `2` (Dest Port).
 
-Unfiltered (no `q`) responses are cached server-side per `(md5, type)` and invalidated on delete/reanalyze - repeat requests for the same view are effectively instant.
+Unfiltered (no `q`) responses are cached server-side per `(md5, type)` - for types with server-side aggregation columns (`db.AGGREGATION_JSON_PATHS`) - and invalidated on delete/reanalyze - repeat requests for the same view are effectively instant.
 
 ---
 
@@ -275,9 +238,9 @@ The Traffic Map's data: an analysis's Suricata flows and alerts by country over 
  "flows": 207010, "alertCount": 157, "type": null, "hasBytes": true,
  "geo": {"source": "DB-IP IP to Country Lite", "date": "2026-11"}}
 ```
-`start` is the first flow's or alert's time (epoch seconds) and `span` the seconds to the last. Each bucket is `[bin, source country, destination country, flows, bytes]`; each alert is `[seconds after start, source country, destination country, severity, signature, source IP, destination IP]`, at most 2,000 of them, in time order - when there are more, the 2,000 most severe are kept (`alertCount` is the full count). `totals` is flows and bytes per country, as source or destination. With a `type`, `flows` and the counts are that type's records, and `type` names it (`null` for flows); `hasBytes` is `false` when the type has no byte counts (anything but flows and tshark's connection rows), so every bytes figure is 0. A country is an ISO 3166-1 alpha-2 code, `LAN` for an address that doesn't route on the internet, or `??` when there's none. `geo` is `null` when the image's IP location data isn't installed (a local development run), in which case every public address is `??`. An analysis with no flows or alerts gets `"start": null` and empty lists.
+`start` is the first flow's or alert's time (epoch seconds) and `span` the seconds to the last. Each bucket is `[bin, source country, destination country, flows, bytes]`; each alert is `[seconds after start, source country, destination country, severity, signature, source IP, destination IP]`, at most 2,000 of them, in time order - when there are more, the 2,000 most severe are kept (`alertCount` is the full count). `totals` is flows and bytes per country, as source or destination. With a `type`, `flows` and the counts are that type's records, and `type` names it (`null` for flows); `hasBytes` is `false` when the type has no byte counts (anything but flows, tshark's connection rows and `all`), so every bytes figure is 0. A country is an ISO 3166-1 alpha-2 code, `LAN` for an address that doesn't route on the internet, or `??` when there's none. `geo` is `null` when the image's IP location data isn't installed (a local development run), in which case every public address is `??`. An analysis with no flows or alerts gets `"start": null` and empty lists.
 
-Unfiltered (no `q`) responses are cached per analysis and type, like `/api/sankey-data`.
+Unfiltered (no `q`) responses are cached per analysis and type, like `/api/sankey-data` (and for `all` and `findings` too).
 
 ---
 
@@ -447,8 +410,10 @@ Loads a historical analysis by MD5.
 
 **Response:**
 ```json
-{"success": true, "md5": "<hash>", "file_name": "<filename>", "notes": "<notes text or empty string>"}
+{"success": true, "md5": "<hash>", "file_name": "<display name>", "notes": "<notes text or empty string>"}
 ```
+
+`file_name` is the name given with `POST /api/rename-analysis`, if any, else the uploaded file's.
 
 **Errors:** `400` if MD5 is invalid or path is unsafe. `404` if analysis not found. `400` if a not-yet-imported eve.json exceeds the size limit.
 
@@ -524,6 +489,8 @@ Where tshark stands for a PCAP analysis. Alongside Suricata, tshark decodes the 
 | `not_started` | Not queued yet |
 | `unavailable` | Not a PCAP analysis |
 | `disabled` | tshark is switched off in Settings |
+
+---
 
 ### `GET /api/sigma-alerts`
 
@@ -668,7 +635,7 @@ If the upload was a ZIP archive containing more than one supported file, every e
 **Processing flow:**
 1. Detects file type (PCAP magic bytes, log content, or ZIP `PK` magic bytes - except files with Office extensions like `.docx`/`.xlsx`, which are ZIPs internally but analyzed as regular files)
 2. Computes MD5 hash
-3. If already analyzed (`eve.json` or `events.db` for PCAPs, `events.db` for non-PCAPs), returns `ready`
+3. If already analyzed (an `eve.json` or `events.db` exists), returns `ready`
 4. For PCAPs: saves file, spawns Suricata in background thread, returns `processing` with `phase: "network"`
 5. For log files: saves the file and imports it into `events.db` in the background, returns `processing` with `phase: "logs"`
 6. For email messages: saves the message, then in the background parses it into `email`/`link` events and stores and YARA-scans the message and each decoded attachment (in the analysis's `filestore/`, the same layout Suricata uses), returns `processing` with `phase: "email"`
@@ -735,7 +702,7 @@ or
 ```json
 {"status": "processing", "phase": "network", "meta": {...}}
 ```
-or, if analysis (Suricata/YARA/Zircolite) failed:
+or, if analysis (Suricata/YARA/Zircolite/email parsing) failed:
 ```json
 {"status": "error", "message": "<failure reason>"}
 ```
@@ -772,9 +739,51 @@ Runs tshark for a PCAP analysis on request, whatever its size - for a capture ov
 
 **Request Body:** `{"md5": "<md5>"}` (`400` if invalid, `404` if the analysis doesn't exist)
 
+---
+
 ### `GET /api/shark-settings` / `POST /api/shark-settings`
 
-Whether tshark runs at all, for every analysis on the server - on by default. `GET` returns `{"enabled": true}`; `POST` with `{"enabled": false}` (or `true`) changes it and returns the new value (`400` unless `enabled` is a boolean). Turning it off stops new runs (one already running finishes); analyses keep the protocols already added. Kept in the data directory's `shark_settings.json`.
+Whether tshark runs at all, for every analysis on the server - on by default. `GET` returns `{"enabled": true}`; `POST` with `{"enabled": false}` (or `true`) changes it and returns the new value (`400` unless `enabled` is a boolean, `500` if it couldn't be saved). Turning it off stops new runs (one already running finishes); analyses keep the protocols already added. Kept in the data directory's `shark_settings.json`.
+
+---
+
+### `POST /api/update-rules`
+
+Starts an update for one ruleset, or all three. Triggered by the Rules modal's per-ruleset "Update" buttons and its "Update All" button.
+
+**Request body:** `{"ruleset": "suricata"|"yara"|"sigma"|"all"}` - plus two optional Suricata-only fields (ignored for the other rulesets even under `"all"`): `sources`, a list of Suricata rule-source slugs to enable (validated against `SURICATA_RULE_SOURCES`), and `showProtocolDecodeAlerts`, a boolean. `sources` may also include `"custom"`, which turns the saved custom rules on - leaving it out of a `sources` list turns them off (they stay saved); omitting `sources` leaves them as they are.
+
+**Response:** `{"status": "started"}`
+
+**Errors:** `400` if `ruleset` isn't one of the four allowed values, if `sources` isn't a list of strings or names an unknown slug, or if `showProtocolDecodeAlerts` isn't a boolean. `409` ("Rule update already in progress") if the targeted ruleset (or, for `"all"`, any one of the three) is already running.
+
+---
+
+### `POST /api/etpro-code`
+
+Saves the Emerging Threats Pro access code, used to download the `et/pro` source, or with an empty code removes it - which also turns ET Pro off, deletes its downloaded rules, and puts ET Open back if it's enabled. Saving doesn't download anything: the next `POST /api/update-rules` with `et/pro` in `sources` does (the Rules modal starts one straight after).
+
+**Request body:** `{"code": <string>}` - 8 to 64 letters and digits (surrounding spaces are trimmed), or `""` to remove it
+
+**Response:** `{"codeSet": <boolean>, "codeHint": <last 4 characters or null>, "warnings": [<string>, ...]}` - the code itself is never sent back
+
+**Errors:** `400` if `code` isn't a string or isn't 8-64 letters and digits, `409` while a Suricata rules update is running, `415` without `Content-Type: application/json`.
+
+---
+
+### `POST /api/custom-rules`
+
+Checks custom Suricata rules and, only if every rule passes, saves them and turns them on for the next analysis. Empty text deletes them.
+
+**Request body:** `{"rules": <text>}`
+
+The checks, in order (each stops the save): at most 1 MB and 5,000 rules, and no NUL or other control character but tabs and line breaks (Windows line endings are fine); then, together, every line that isn't a comment a rule with its options in parentheses, no rule indented with a space or tab (Suricata skips the line), no `dataset`, `datarep`, `iprep`, `lua`, `luajit`, `luaxform`, `filemd5`, `filesha1` or `filesha256` in any rule, and every rule's `sid` present, in 1000000-1999999, and used once; then `suricata -T` over the rules alone.
+
+**Response:** `{"saved": true, "count": <number>}`
+
+**Errors:** `400` `{"error": "The rules were not saved", "problems": [{"line": <number or null>, "message": <string>}, ...]}` when a check fails - nothing is written; `line` is `null` for a problem with the whole text. `400` if `rules` isn't a string, `415` without `Content-Type: application/json`, `403` when the server runs with `ALLOW_CUSTOM_RULES=false`.
+
+---
 
 ### `POST /api/delete-analysis`
 
@@ -858,7 +867,7 @@ whole-analysis notes). An empty (or whitespace-only) value clears the note.
 ```
 
 **Errors:** `400` for invalid MD5, unsafe path, invalid `table`, invalid
-`rowId`, or non-string `note`. `404` if analysis not found.
+`rowId`, or non-string `note`. `404` if analysis not found. `500` if the note couldn't be saved.
 
 Row-level notes are lost on `POST /api/reanalyze` (it rebuilds `events.db`
 from scratch) - unlike whole-analysis notes (`notes.txt`), which reanalyze
@@ -891,7 +900,7 @@ to see acknowledged rows again.
 ```
 
 **Errors:** `400` for invalid MD5, unsafe path, invalid `table`, invalid
-`rowId`, or non-boolean `acknowledged`. `404` if analysis not found.
+`rowId`, or non-boolean `acknowledged`. `404` if analysis not found. `500` if the change couldn't be saved.
 
 Acknowledged state is scoped to the current analysis only and, like
 row-level notes, is lost on `POST /api/reanalyze`.
@@ -922,7 +931,7 @@ non-empty array of integers (not booleans), capped at `MAX_QUERY_LIMIT`
 
 **Errors:** `400` for invalid MD5, unsafe path, invalid `table`, or invalid
 `rowIds` (wrong type, empty, non-integer/boolean entries, or too many).
-`404` if analysis not found.
+`404` if analysis not found. `500` if the change couldn't be saved.
 
 ---
 
@@ -937,7 +946,7 @@ Deletes all historical analyses (every MD5-shaped directory under the data root)
 {"success": true, "deleted": 5}
 ```
 
-**Errors:** `500` if every analysis directory fails to delete.
+**Errors:** `500` if nothing was deleted and at least one analysis directory failed to delete.
 
 ---
 

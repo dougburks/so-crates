@@ -4014,20 +4014,24 @@
         // in the click handler - avoids guessing: a label that HAPPENS to
         // collide with something read genuinely doesn't need to worry
         // about it, since only these two call sites ever set it.
-        // htmlRowText for a panel with many optional rows, most records
-        // filling few: a row only for a value (a 0 is one)
-        function htmlRowTextIfSet(label, text, className) {
-            return text === undefined || text === null || text === false || text === '' ? '' : htmlRowText(label, text, className);
-        }
-
-        function htmlRowText(label, text, className, style, dynamicField) {
+        // pivotValue: what a pivot filters on when it isn't the text shown
+        // - a formatted number (`3.5×`) has to pivot on the raw value its
+        // column compares (`3.5`), or Include matches nothing.
+        function htmlRowText(label, text, className, style, dynamicField, pivotValue) {
             // A 0 is a value (Modbus write data, a DNP3 address) - only
             // nothing, or false, leaves the row blank
             const value = text === undefined || text === null || text === false ? '' : String(text);
             if (!value) return htmlRow(label, '', className, style);
-            const pivotPayload = dynamicField ? [label, value, true] : [label, value];
+            const pivotOn = pivotValue === undefined ? value : String(pivotValue);
+            const pivotPayload = dynamicField ? [label, pivotOn, true] : [label, pivotOn];
             const encoded = encodeURIComponent(JSON.stringify(pivotPayload));
             return htmlRow(label, `<span class="detail-value-pivot" data-detail-pivot="${encoded}">${escapeHtml(value)}</span>`, className, style);
+        }
+
+        // htmlRowText for a panel with many optional rows, most records
+        // filling few: a row only for a value (a 0 is one)
+        function htmlRowTextIfSet(label, text, className, pivotValue) {
+            return text === undefined || text === null || text === false || text === '' ? '' : htmlRowText(label, text, className, undefined, undefined, pivotValue);
         }
 
         function maybeLinkifyValue(value) {
@@ -5183,7 +5187,7 @@
             if (m.unknown) html += htmlRowText('Unrecognized', `${m.unknown.toLocaleString()} lines`);
             html += htmlRowText('Request Bytes', (m.request_bytes || 0).toLocaleString());
             html += htmlRowText('Response Bytes', (m.response_bytes || 0).toLocaleString());
-            if (m.amplification !== undefined) html += htmlRowText('Amplification', `${m.amplification.toLocaleString()}× (UDP)`);
+            if (m.amplification !== undefined) html += htmlRowText('Amplification', `${m.amplification.toLocaleString()}× (UDP)`, undefined, undefined, undefined, m.amplification);
             return html;
         }
 
@@ -5471,7 +5475,7 @@
             html += htmlRowText('Responders', (w.responders || []).join(', '), 'mono');
             html += htmlRowText('Responses', w.responses > 1 ? w.responses.toLocaleString() : '');
             html += htmlRowText('Response Size', size(w.response_bytes));
-            if (w.amplification !== undefined) html += htmlRowText('Amplification', `${w.amplification.toLocaleString()}×`);
+            if (w.amplification !== undefined) html += htmlRowText('Amplification', `${w.amplification.toLocaleString()}×`, undefined, undefined, undefined, w.amplification);
             html += htmlRowText('Transmissions', w.transmissions > 1 ? w.transmissions.toLocaleString() : '');
             html += htmlRowText('Message ID', w.message_id, 'mono');
             html += htmlRowText('Relates To', w.relates_to, 'mono');
@@ -5499,7 +5503,7 @@
             html += htmlRowTextIfSet('Responses', m.responses > 1 ? m.responses.toLocaleString() : '');
             html += htmlRowTextIfSet('Response Size', m.responses ? size(m.response_bytes) : '');
             html += htmlRowTextIfSet('Response Time', m.response_time !== undefined ? `${m.response_time} s` : '');
-            if (m.amplification !== undefined) html += htmlRowTextIfSet('Amplification', `${m.amplification.toLocaleString()}×`);
+            if (m.amplification !== undefined) html += htmlRowTextIfSet('Amplification', `${m.amplification.toLocaleString()}×`, undefined, m.amplification);
             return html;
         }
 
@@ -10886,7 +10890,7 @@
                 case 'xdmcp': {
                     const cols = getColumnsForType(etype).slice(6);
                     colSpan = cols.length + 6;
-                    row = rowPrefixCells(e) + cols.map(col => `<td${['Search Target', 'Location', 'User', 'Password', 'Chassis ID', 'Port ID', 'Device ID', 'Management IP', 'Hostname', 'Client MAC', 'Assigned IP', 'Host', 'Program', 'Message', 'SNI / Host', 'Subject', 'JA4', 'Machine Name', 'Destination', 'Destination Port', 'Calling Station', 'Mapped Address', 'Relayed Address', 'URI', 'Query', 'Service Type', 'Scopes', 'URL', 'Client Host', 'Firmware', 'Server Host', 'Route', 'Inner Host', 'Display Address', 'Issuer'].includes(col) ? ' class="mono"' : ''}>${escapeHtml(extractValue(e, col))}</td>`).join('') + '</tr>';
+                    row = rowPrefixCells(e) + cols.map(col => `<td${['Search Target', 'Location', 'User', 'Password', 'Chassis ID', 'Port ID', 'Device ID', 'Management IP', 'Hostname', 'Client MAC', 'Assigned IP', 'Host', 'Program', 'Message', 'SNI / Host', 'Subject', 'JA4', 'Machine Name', 'Destination', 'Destination Port', 'Calling Station', 'Mapped Address', 'Relayed Address', 'URI', 'Query', 'Service Type', 'Scopes', 'URL', 'Client Host', 'Firmware', 'Server Host', 'Route', 'Inner Host', 'Display Address', 'Issuer', 'Sent', 'Answer', 'External Address'].includes(col) ? ' class="mono"' : ''}>${escapeHtml(extractValue(e, col))}</td>`).join('') + '</tr>';
                     break;
                 }
                 case 'nbns': {

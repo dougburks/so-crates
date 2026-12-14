@@ -24088,3 +24088,44 @@ class TestHostileRecordRendering(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+
+
+class TestAmplificationPivotValue(unittest.TestCase):
+    """REGRESSION: the detail panel shows amplification formatted (`3.5×`),
+    but its column compares the raw number (`3.5`) - the pivot must carry
+    the raw value, or Include/Only match nothing."""
+
+    def _pivot(self, event, label):
+        from tests.jsdom_helper import js_statements
+        result = js_statements('''
+            var div = document.createElement('div');
+            div.innerHTML = formatEvent(''' + json.dumps(event) + ''');
+            var span = Array.from(div.querySelectorAll('[data-detail-pivot]')).find(function(s) {
+                return JSON.parse(decodeURIComponent(s.dataset.detailPivot))[0] === ''' + json.dumps(label) + ''';
+            });
+            window.__jsdom_result = { text: span ? span.textContent : null,
+                pair: span ? JSON.parse(decodeURIComponent(span.dataset.detailPivot)) : null };
+        ''')
+        return result
+
+    def _event(self, etype, body):
+        return {'event_type': etype, 'timestamp': '2026-01-01T00:00:00', 'proto': 'UDP',
+                'src_ip': '10.0.0.5', 'src_port': 5000, 'dest_ip': '10.0.0.9', 'dest_port': 19, etype: body}
+
+    def test_small_service(self):
+        r = self._pivot(self._event('small_service', {'service': 'chargen', 'transport': 'udp', 'request_bytes': 2,
+                                                      'response_bytes': 7, 'responses': 1, 'answered': True,
+                                                      'amplification': 3.5}), 'Amplification')
+        self.assertEqual(r['text'], '3.5×')
+        self.assertEqual(r['pair'], ['Amplification', '3.5'])
+
+    def test_wsd(self):
+        r = self._pivot(self._event('wsd', {'action': 'Probe', 'responses': 1, 'response_bytes': 900,
+                                            'amplification': 12.5}), 'Amplification')
+        self.assertEqual(r['pair'], ['Amplification', '12.5'])
+
+    def test_memcache(self):
+        r = self._pivot(self._event('memcache', {'command': 'stats', 'request_bytes': 15, 'response_bytes': 1500,
+                                                 'amplification': 100}), 'Amplification')
+        self.assertEqual(r['text'], '100× (UDP)')
+        self.assertEqual(r['pair'], ['Amplification', '100'])

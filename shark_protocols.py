@@ -2276,7 +2276,6 @@ class WSDiscovery:
 # answered. Read from the frame's bytes, which tshark's KNXnet/IP
 # dissector covers whole (@kip).
 
-KNXIP_PORT = 3671
 _KNXIP_SERVICES = {
     0x0201: 'Search Request', 0x0202: 'Search Response', 0x0203: 'Description Request',
     0x0204: 'Description Response', 0x0205: 'Connect Request', 0x0206: 'Connect Response',
@@ -2584,7 +2583,11 @@ class SmallService:
 
     def feed(self, pkt, v):
         sport, dport = _int(pkt.sport), _int(pkt.dport)
-        if _SMALL_SERVICES.get(dport) == pkt.app:
+        if sport == dport and _SMALL_SERVICES.get(dport) == pkt.app:
+            # Two services aimed at each other (echo 7 <-> 7): the flow's
+            # client is the one that spoke first
+            from_client = pkt.src == pkt.flow.client
+        elif _SMALL_SERVICES.get(dport) == pkt.app:
             from_client = True
         elif _SMALL_SERVICES.get(sport) == pkt.app:
             from_client = False
@@ -2617,6 +2620,13 @@ class SmallService:
         records = []
         for flow, first, body, _asked in self.flows.values():
             body = dict(body)
+            # An empty datagram - RFC 868's UDP time request, a probe of
+            # echo or chargen - carries no field, so it was never fed: the
+            # flow's own count of the client's packets has it
+            if body['transport'] == 'udp' and _SMALL_SERVICES.get(flow.sport) == body['service'] and \
+                    flow.cport != flow.sport and flow.pkts_ts > body['requests']:
+                body['requests'] = flow.pkts_ts
+                first = min(first, flow.first)
             body['answered'] = body['responses'] > 0
             if body['transport'] == 'udp' and body['answered'] and body['request_bytes']:
                 body['amplification'] = round(body['response_bytes'] / body['request_bytes'], 1)
@@ -2660,6 +2670,9 @@ _PCP_RESULTS = {0: 'success', 1: 'unsupported version', 2: 'not authorized', 3: 
 _PCP_OPTIONS = {1: 'THIRD_PARTY', 2: 'PREFER_FAILURE', 3: 'FILTER'}
 _PCP_MAX_SIZE = 1100            # RFC 6887's largest message
 _PCP_MAX_OPTIONS = 20
+# How long after a request its answers can come: NAT-PMP's nine
+# transmissions, its wait doubling from 250 ms, take 128 s; PCP's are sooner
+_PCP_ANSWER_WINDOW = 128
 _IP_PROTOCOL_NAMES = {0: 'all', 1: 'ICMP', 6: 'TCP', 17: 'UDP', 58: 'ICMPv6', 132: 'SCTP'}
 # Addresses a router's own LAN can have: private, carrier-grade NAT,
 # link-local, loopback - not the documentation or benchmarking ranges,
@@ -2680,6 +2693,11 @@ def _internal_address(address):
         return True             # nothing to judge it by - don't call it external
     if ip.version == 6 and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
+    if ip.version == 6:
+        # A LAN's IPv6 clients have global addresses (PCP's IPv6 firewall
+        # pinholes are its main use there), so there's nothing to judge
+        # one by without the router's own prefix
+        return True
     return any(ip in network for network in _INTERNAL_NETWORKS if network.version == ip.version)
 
 
@@ -2692,9 +2710,17 @@ def _pcp_address(raw):
 
 def _natpmp_parse(raw, op):
     response, code = op >= 128, op & 0x7f
+    out = {'version': 'NAT-PMP', 'opcode': _NATPMP_OPCODES.get(code, f'opcode {code}')}
     if code not in _NATPMP_OPCODES:
-        return None
-    out = {'version': 'NAT-PMP', 'opcode': _NATPMP_OPCODES[code]}
+        # An opcode NAT-PMP doesn't have (a scanner's): the router answers
+        # with just the header, result 5 (unsupported opcode)
+        if not response:
+            return False, out
+        if len(raw) < 8:
+            return None
+        result, epoch = struct.unpack('!HI', raw[2:8])
+        out.update(result=_NATPMP_RESULTS.get(result, f'result {result}'), epoch=epoch)
+        return True, out
     if code:
         out['mapped_protocol'] = 'UDP' if code == 1 else 'TCP'
     if not response:
@@ -2730,7 +2756,10 @@ def _pcp_options(raw, at, out):
         if code == 1 and length == 16:
             out['third_party'] = _pcp_address(data)
         elif code == 3 and length == 20:
-            out.setdefault('filters', []).append(f'{_pcp_address(data[4:20])}/{data[1]} port {struct.unpack("!H", data[2:4])[0]}')
+            peer, prefix = _pcp_address(data[4:20]), data[1]
+            if ':' not in peer and prefix >= 96:
+                prefix -= 96        # an IPv4-mapped address's prefix counts its 96 mapping bits
+            out.setdefault('filters', []).append(f'{peer}/{prefix} port {struct.unpack("!H", data[2:4])[0]}')
         name = _PCP_OPTIONS.get(code, f'option {code}')
         if name not in options:
             options.append(name)
@@ -2774,7 +2803,9 @@ def _pcp_parse(raw, op):
             port, peer = struct.unpack('!H', raw[at:at + 2])[0], _pcp_address(raw[at + 4:at + 20])
             out['remote_peer'] = f'[{peer}]:{port}' if ':' in peer else f'{peer}:{port}'
             at += 20
-    _pcp_options(raw, at, out)
+    # An unknown opcode's own data comes first, and its length is unknown
+    if code in _PCP_OPCODES:
+        _pcp_options(raw, at, out)
     return response, out
 
 
@@ -2842,6 +2873,12 @@ class PortControl:
             self.records.append((pkt.flow, pkt.when, self.event_type, body))
             return
         body, _raw, started, _asker = open_request
+        if pkt.when - started > _PCP_ANSWER_WINDOW:
+            # Long after the request: the server's own unsolicited response
+            # (RFC 6887 14.2 - its epoch or address changed), not an answer
+            del self.on_flow[pkt.flow.key]
+            self._reply(pkt, raw, parsed)
+            return
         body['responses'] = body.get('responses', 0) + 1
         body['response_bytes'] = body.get('response_bytes', 0) + len(raw)
         if body['responses'] > 1:

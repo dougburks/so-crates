@@ -10,7 +10,7 @@ an analysis directory once someone loads a sample.
 
 All four use only reserved .example domains, documentation-range public
 IPs (RFC 2606, RFC 5737) and private ones for the victim's network
-(RFC 1918), and tell one story (docs/usage/analyzing-files.md):
+(RFC 1918), and tell one story (docs/usage/sample-story.md):
 a phishing email delivers a macro document (email); opening it on
 Jordan's workstation starts PowerShell, which downloads a payload that
 persists and harvests saved credentials (log); the download and the
@@ -420,11 +420,10 @@ class _Capture:
         """After the payload is dropped, its post-exploitation beacon: a DGA
         burst (a dozen algorithmically-generated domains, most NXDOMAIN, one
         resolving to the C2) that lights up the DNS Heuristics tab, a C2
-        check-in over TLS whose self-signed certificate Suricata flags as a
-        Finding, and an IRC C2 join - a protocol tshark identifies but neither
-        Suricata nor shark_protocols parses, so it becomes a connection row
-        (conn_irc) in the Connections section. All attacker traffic, run from
-        the workstation."""
+        check-in over TLS whose self-signed certificate is a Finding, and
+        an IRC C2 join - which Suricata doesn't parse but shark_protocols
+        does, so it becomes an irc record (and an IRC Finding). All
+        attacker traffic, run from the workstation."""
         # DGA domain-generation beacon, one query each over one stub->resolver
         # flow (as a Windows stub resolver reuses its source port for a burst).
         for i, domain in enumerate(_DGA_DOMAINS):
@@ -442,8 +441,8 @@ class _Capture:
                                     + _tls_handshake(14, b''))  # ServerHelloDone
         self.session(51801, 443, [(True, client_hello), (False, server_flight)], gap=2.0)
         # IRC C2: the bot registers and joins its channel, where the operator's
-        # topic carries a command. tshark decodes IRC; neither Suricata nor
-        # shark_protocols parses it, so it lands as a conn_irc connection row.
+        # topic carries a command. Suricata doesn't parse IRC; shark_protocols
+        # does, so it lands as an irc record with the nick, server and topic.
         self.session(51802, 6667, [
             (False, b':irc.c2.example NOTICE AUTH :*** Looking up your hostname\r\n'),
             (True, b'NICK win-' + _WORKSTATION_NB.encode() + b'\r\n'),
@@ -512,8 +511,8 @@ def build_pcap_sample():
     metadata view with protocols Suricata's own analysis leaves out. After
     the download, the payload beacons: a DGA burst of a dozen generated
     domains (DNS Heuristics flags them), a TLS C2 check-in whose self-signed
-    certificate is a Finding, and an IRC C2 join that becomes a connection
-    row (conn_irc) since tshark names it but nothing parses it."""
+    certificate is a Finding, and an IRC C2 join that becomes an irc record,
+    which tshark parses and Suricata doesn't."""
     cap = _Capture(start=1770108270.0)  # 2026-02-03T08:44:30Z, matching the log sample
     payload = build_binary_sample()
     cap.chatter()  # the workstation's normal Windows LAN chatter (tshark decodes it, Suricata doesn't)

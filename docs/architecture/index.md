@@ -20,7 +20,7 @@ Browser ──▶ /cyberchef/ (bundled CyberChef, served by the same process;
                          Send to CyberChef hands it payloads from the app)
 ```
 
-All state is file-based under `~/socrates-data/`. No database server, no external services.
+All state is file-based under `DATA_DIR` (`~/socrates-data/` by default, `/data` in the container), plus short-lived tshark and stream files in `/tmp`. No database server, no external services.
 
 ## Server
 

@@ -381,6 +381,25 @@ def _email_or_binary(path):
         return 'email'
 
 
+_MAX_ROW_ID = 2 ** 63 - 1       # SQLite's largest integer
+
+
+def _is_row_id(value):
+    """A table row's id: an int (bool is an int subclass, so not one of
+    those), in SQLite's range - a bigger one raised OverflowError deep in
+    sqlite3 and the request got no response."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _MAX_ROW_ID
+
+
+def _write_name_if_missing(dir_path, name):
+    """The display name, unless one is already there - a reanalyze keeps
+    the name the user gave the analysis (rename-analysis)."""
+    name_path = os.path.join(dir_path, 'name.txt')
+    if not os.path.exists(name_path):
+        with open(name_path, 'w') as f:
+            f.write(name)
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     # Set by do_GET for a /cyberchef/ request that passed its path checks -
     # switches translate_path() to CYBERCHEF_DIR and _add_security_headers()
@@ -532,7 +551,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return None
         try:
             data = json.loads(post_data)
-        except json.JSONDecodeError:
+        except ValueError:          # JSONDecodeError, or a body that isn't UTF-8
             self._send_error(400, 'Invalid JSON body')
             return None
         if not isinstance(data, dict):
@@ -1118,7 +1137,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 # A cut-off pcap is a corrupt download - refuse rather than
                 # serve a partial file that looks complete.
                 self._send_error(413, 'Stream too large to download')
-            elif returncode == 0 and len(stdout) > 0:
+            # (tcpdump writes the 24-byte pcap header even when no packet matches)
+            elif returncode == 0 and len(stdout) > 24:
                 filename = f"stream_{src}_{sport}_to_{dst}_{dport}.pcap"
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/vnd.tcpdump.pcap')
@@ -1475,7 +1495,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         row_id = data.get('rowId')
         # bool is a subclass of int in Python, so a bare isinstance(x, int)
         # check would silently accept True/False from a malformed request.
-        if not isinstance(row_id, int) or isinstance(row_id, bool):
+        if not _is_row_id(row_id):
             self._send_error(400, 'Invalid rowId')
             return
 
@@ -1522,7 +1542,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if table is None:
             return None, None
         row_id = data.get('rowId')
-        if not isinstance(row_id, int) or isinstance(row_id, bool):
+        if not _is_row_id(row_id):
             self._send_error(400, 'Invalid rowId')
             return None, None
         return table, row_id
@@ -1596,7 +1616,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # enormous executemany.
         if (not isinstance(row_ids, list) or not row_ids
                 or len(row_ids) > config.MAX_QUERY_LIMIT
-                or not all(isinstance(r, int) and not isinstance(r, bool) for r in row_ids)):
+                or not all(_is_row_id(r) for r in row_ids)):
             self._send_error(400, 'Invalid rowIds')
             return
 
@@ -1633,7 +1653,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         try:
             report = json.loads(body).get('csp-report', {})
-        except (json.JSONDecodeError, AttributeError):
+        except (ValueError, AttributeError):    # (a body that isn't UTF-8 is a ValueError too)
             report = {}
         if not isinstance(report, dict):
             report = {}      # garbage posted here gets the same 204, not a 500
@@ -1934,7 +1954,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def handle_get_version_check(self, params):
         """Hits GitHub's releases API - the frontend never calls this route
-        unless the user has explicitly opted in via the Settings checkbox
+        unless the user has explicitly opted in via the About modal's checkbox
         (see pollOhmydebnTheme() for the same "check localStorage before
         ever fetching" pattern this mirrors). GITHUB_RELEASES_API is a
         hardcoded constant, not user input, so this doesn't need the
@@ -2066,9 +2086,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
         Returns the 'ready' response dict if deduped (caller should return
         it immediately), or None if the caller should continue processing.
+        The same file uploaded again while its analysis is still running
+        is deduped too, as 'processing': a log has no events.db until its
+        import ends, and a second run in the same folder would import every
+        event twice.
         """
         if any(os.path.exists(os.path.join(dir_path, marker)) for marker in dedup_markers):
             return {'status': 'ready', 'md5': md5_hash}
+        phase = read_phase(dir_path)
+        if phase is not None:
+            return {'status': 'processing', 'md5': md5_hash, 'phase': phase}
         os.makedirs(dir_path, exist_ok=True)
         commit_fn()
         return None
@@ -2279,8 +2306,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
             try:
                 analyze_standalone_file(dir_path, file_path, DATA_DIR)
-                with open(os.path.join(dir_path, 'name.txt'), 'w') as f:
-                    f.write(safe_filename)
+                _write_name_if_missing(dir_path, safe_filename)
             except Exception as e:
                 _set_error(dir_path, f'Analysis failed: {e}')
             finally:
@@ -2327,8 +2353,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     add_analysis_warning(dir_path, f'The YARA scan of the message or its attachments failed - '
                                                    f'File Alerts may be missing: {reason}')
                 create_email_analysis_db(db_file, events)
-                with open(os.path.join(dir_path, 'name.txt'), 'w') as f:
-                    f.write(safe_filename)
+                _write_name_if_missing(dir_path, safe_filename)
             except Exception as e:
                 _set_error(dir_path, f'Email analysis failed: {e}')
             finally:
@@ -2345,8 +2370,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 error = analyze_log_file(dir_path, file_path, DATA_DIR)
                 if error:
                     _set_error(dir_path, error)
-                with open(os.path.join(dir_path, 'name.txt'), 'w') as f:
-                    f.write(safe_filename)
+                _write_name_if_missing(dir_path, safe_filename)
             except Exception as e:
                 _set_error(dir_path, f'Log analysis failed: {e}')
             finally:

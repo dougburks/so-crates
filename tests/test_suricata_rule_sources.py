@@ -1039,3 +1039,47 @@ class TestEtPro(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestAtomicRuleWrites(unittest.TestCase):
+    """REGRESSION: a rules update rewrote suricata.yaml and copied rules
+    files over the active ones in place, so an analysis starting at that
+    moment could read a half-written file. Each is now written beside its
+    destination and renamed over it."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_copy_replaces_the_file_whole_and_leaves_no_temp(self):
+        from suricata_analyzer import _copy_atomically
+        src, dst = os.path.join(self.dir, 'src.rules'), os.path.join(self.dir, 'dst.rules')
+        with open(src, 'w') as f:
+            f.write('new\n')
+        with open(dst, 'w') as f:
+            f.write('old\n')
+        _copy_atomically(src, dst)
+        with open(dst) as f:
+            self.assertEqual(f.read(), 'new\n')
+        self.assertEqual(sorted(os.listdir(self.dir)), ['dst.rules', 'src.rules'])
+
+    def test_a_failed_copy_keeps_the_old_file_and_no_temp(self):
+        from suricata_analyzer import _copy_atomically
+        dst = os.path.join(self.dir, 'dst.rules')
+        with open(dst, 'w') as f:
+            f.write('old\n')
+        with self.assertRaises(OSError):
+            _copy_atomically(os.path.join(self.dir, 'missing.rules'), dst)
+        with open(dst) as f:
+            self.assertEqual(f.read(), 'old\n')
+        self.assertEqual(os.listdir(self.dir), ['dst.rules'])
+
+    def test_write_leaves_no_temp(self):
+        from suricata_analyzer import _write_atomically
+        path = os.path.join(self.dir, 'suricata.yaml')
+        _write_atomically(path, 'rule-files:\n')
+        with open(path) as f:
+            self.assertEqual(f.read(), 'rule-files:\n')
+        self.assertEqual(os.listdir(self.dir), ['suricata.yaml'])

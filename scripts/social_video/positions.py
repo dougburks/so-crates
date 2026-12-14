@@ -31,7 +31,7 @@ async def main(base_url, md5, record):
         page = await browser.new_page(viewport={'width': 1600, 'height': 3600})
         await page.goto(base_url, wait_until='networkidle')
         await page.evaluate("() => { localStorage.setItem('socrates_findingsInfoCollapsed', 'true');"
-                            " localStorage.setItem('socrates_welcomeSeen', 'true'); }")
+                            " localStorage.setItem('socrates_hideHelp', 'true'); }")
 
         async def open_card(section):
             await page.goto(f'{base_url}?file={md5}', wait_until='networkidle')

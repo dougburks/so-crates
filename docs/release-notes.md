@@ -37,7 +37,29 @@
   log after the first starts about two seconds sooner. Zircolite takes
   about 45 MB more of the container image
 - **D3** is updated to v7.9.2 - updates to the libraries it's built
-  from; the Sankey Diagram and Traffic Map draw as before
+  from. The Sankey Diagram may stack a column's nodes in a different
+  order than before; the flows and counts are the same
+
+### Fixes
+
+- A record's **Amplification** in its detail panel (memcached,
+  WS-Discovery, Small Services) can be pivoted on: Include and Only
+  matched nothing, since the pivot carried the value as shown (`3.5×`)
+  instead of the number
+- Uploading a log, email or binary again while its first analysis was
+  still running started a second one in the same folder, and every log
+  event and Sigma Alert was stored twice. The second upload now follows
+  the first
+- Reanalyzing a log, email or binary no longer puts back the uploaded
+  file's name over one you renamed it to
+- **Download stream** for a flow with no packets the carve can find
+  answers that it found none, rather than an empty pcap
+- A file analyzed on its own keeps its hashes and metadata (MD5, SHA1,
+  SHA256, type, entropy, strings, EXIF) when YARA or its rules are
+  missing, or the scan fails - only the matches need YARA
+- Updating the Suricata rules replaces each file whole, so an analysis
+  starting during the update can't read a half-written `suricata.yaml`
+  or rules file
 
 ## 5.4.0
 

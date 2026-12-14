@@ -89,7 +89,7 @@ async def capture(base_url, md5, shots, record):
         await page.evaluate("""() => {
             localStorage.setItem('socrates_findingsInfoCollapsed', 'true');
             localStorage.removeItem('socrates_statGroupsCollapsed');
-            localStorage.setItem('socrates_welcomeSeen', 'true');
+            localStorage.setItem('socrates_hideHelp', 'true');
             localStorage.setItem('socrates-theme', 'dark');
         }""")
 

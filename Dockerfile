@@ -29,9 +29,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # (zircolite/_flatten_native.*.so); ZIRCOLITE_REQUIRE_NATIVE=1 fails the build
 # rather than silently falling back to the slower Python kernel. Most wheels
 # on PyPI ship their native libraries with debug symbols; stripping them
-# takes ~21MB off the venv. The select_flatten_kernel('cython') check, after
-# the strip, confirms the venv's Python still loads the kernel and the
-# native dependencies.
+# takes ~21MB off the venv. scripts/check_zircolite_venv.py, after the strip,
+# confirms the venv's Python still loads the kernel and every native library
+# (the final stage runs it again, against its own runtime libraries).
+COPY scripts/check_zircolite_venv.py /tmp/check_zircolite_venv.py
 RUN git clone --depth 1 --branch v4.11.0 \
     https://github.com/wagga40/Zircolite.git /usr/local/lib/zircolite && \
     rm -rf /usr/local/lib/zircolite/.git && \
@@ -44,7 +45,7 @@ RUN git clone --depth 1 --branch v4.11.0 \
     /usr/local/lib/zircolite-venv/bin/pip uninstall -y pip && \
     find /usr/local/lib/zircolite-venv /usr/local/lib/zircolite/zircolite -name '*.so*' -type f \
     -exec strip --strip-unneeded {} + && \
-    /usr/local/lib/zircolite-venv/bin/python3 -c "from zircolite.streaming import select_flatten_kernel; select_flatten_kernel('cython'); import duckdb, lxml.etree, orjson, evtx, pyroaring, ahocorasick, regex" && \
+    /usr/local/lib/zircolite-venv/bin/python3 /tmp/check_zircolite_venv.py && \
     rm -rf /tmp/pdm /root/.cache /usr/local/lib/zircolite/build \
     /usr/local/lib/zircolite/rules /usr/local/lib/zircolite/gui \
     /usr/local/lib/zircolite/pics /usr/local/lib/zircolite/tests \
@@ -265,7 +266,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # logging for several protocols this app supports (enip/ntp - no output
 # module in 7.0.10 at all; websocket/pop3/mdns/ldap/arp - don't exist in
 # 7.0.10's app-layer protocol list at all). Suricata 8 is available via
-# Debian's own trixie-backports repo (8.0.7 as of writing, confirmed via
+# Debian's own trixie-backports repo (8.0.8 as of 5.5.0, confirmed via
 # packages.debian.org) - this mirrors the exact upgrade path validated on a
 # real trixie install, rather than pulling in OISF's own third-party repo.
 # suricata-update is pulled from backports too (1.3.8 vs. regular trixie's
@@ -289,7 +290,12 @@ COPY --from=zircolite-builder /usr/local/lib/zircolite /usr/local/lib/zircolite
 # Root-owned, like the rest of the image: the runtime user runs it, never
 # writes to it
 COPY --from=zircolite-builder /usr/local/lib/zircolite-venv /usr/local/lib/zircolite-venv
-RUN ln -s /usr/local/lib/zircolite/zircolite.py /usr/local/bin/zircolite.py
+# The builder's check again, against this image's libraries: the builder has
+# the development packages, so a library this slim image lacks only shows up here
+COPY scripts/check_zircolite_venv.py /tmp/check_zircolite_venv.py
+RUN /usr/local/lib/zircolite-venv/bin/python3 /tmp/check_zircolite_venv.py && \
+    rm /tmp/check_zircolite_venv.py && \
+    ln -s /usr/local/lib/zircolite/zircolite.py /usr/local/bin/zircolite.py
 
 ENV DATA_DIR=/data
 ENV BIND_ADDRESS=0.0.0.0

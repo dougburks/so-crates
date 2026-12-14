@@ -454,7 +454,7 @@ def create_file_analysis_db(db_path, file_path, yara_matches, file_md5, file_sha
             )
             if result.returncode == 0:
                 magic_desc = result.stdout.strip()
-        except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired) as e:
+        except (OSError, subprocess.TimeoutExpired) as e:
             print(f'Warning: could not run file command: {e}')
 
     timestamp = datetime.now(timezone.utc).isoformat()

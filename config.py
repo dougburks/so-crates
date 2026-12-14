@@ -62,12 +62,13 @@ ZIRCOLITE_CACHE_SUBDIR = 'zircolite-cache'  # Zircolite's analysis of a ruleset'
 # YARA a few days before its own release cadence would strictly warrant.
 # It's the single source of truth for "how old is too old", read by:
 #   - get_suricata_rules_info()/get_yara_rules_info()/get_sigma_rules_info()
-#     ('stale' field), which drives both static/socrates.js's opt-in
-#     checkForStaleRules() notification and the Rules modal's own
-#     amber-date warning (isRulesetStale()/formatDateSpan(), which read it
-#     via /api/rules-info's staleThresholdHours rather than hardcoding
-#     their own separate threshold - the two used to disagree, 24h vs a
-#     30-day frontend-only constant, until they were unified here).
+#     ('stale' field, for API consumers - the frontend no longer reads it)
+#   - /api/rules-info's staleThresholdHours, the default behind both
+#     static/socrates.js's opt-in checkForStaleRules() notification and the
+#     Rules modal's amber-date warning (isRulesetStale(), through
+#     _resolveStaleThresholdHours(), which a per-browser override in the
+#     Rules modal can replace) - they used to disagree, 24h vs a 30-day
+#     frontend-only constant, until they were unified here.
 # Note: is_file_stale(rules_file, RULES_MAX_AGE_HOURS) is also still
 # computed inside setup_yara_rules()/setup_sigma_rules() to decide whether
 # to attempt an actual network refresh, but as of the network-consent

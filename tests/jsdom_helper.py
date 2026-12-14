@@ -21,10 +21,13 @@ D3_SANKEY_PATH = os.path.join(PROJECT_ROOT, 'static', 'd3-sankey.min.js')
 NODE_MODULES = os.path.join(PROJECT_ROOT, 'node_modules')
 
 # JSDOM's page origin for every test - deliberately NOT the app's real,
-# documented dev-server port (8000, see docker-compose's "8000:8000" mapping
-# and README) so a developer running `python3 socrates.py` while the suite
-# is also running can't collide with it. See the 'usable' resources loader
-# comment below for what that collision used to cause.
+# documented dev-server port (8000) so a developer running
+# `python3 socrates.py` while the suite is also running can't collide with
+# it: with resources: 'usable', JSDOM fetches socrates.html's scripts from
+# this origin, and a server answering there ran socrates.js a second time
+# inside the test (AGENTS.md's Release Checklist, step 8). Nothing listens
+# here, so those fetches fail - see the forced exit below for the hang
+# they'd otherwise cause.
 JSDOM_TEST_ORIGIN = 'http://localhost:19999'
 
 
@@ -75,43 +78,17 @@ window.eval({json.dumps(d3_sankey)});
 
     # Build the Node.js script
     node_script = f'''
-const {{ JSDOM, requestInterceptor }} = require('jsdom');
-const fs = require('fs');
-const path = require('path');
+const {{ JSDOM }} = require('jsdom');
 
 const htmlContent = {json.dumps(html)};
 const jsContent = {json.dumps(js)};
 const cssContent = {json.dumps(css)};
 
-// Serves static/* from disk instead of over the network. Without this,
-// anything that triggers a real subresource fetch (e.g. an iframe
-// navigating via srcdoc with a <link rel=stylesheet href="static/...">,
-// as the theme preview iframe does) hangs the whole node process forever:
-// nothing is listening on the {JSDOM_TEST_ORIGIN} base URL in this
-// offline test environment, so the pending request keeps the event loop
-// alive indefinitely and the script never exits on its own.
-const staticFileInterceptor = requestInterceptor(async (request) => {{
-    let pathname;
-    try {{
-        pathname = new URL(request.url).pathname;
-    }} catch (e) {{
-        return undefined;
-    }}
-    if (!pathname.startsWith('/static/')) return undefined;
-    const localPath = path.join(process.cwd(), pathname);
-    if (!fs.existsSync(localPath)) return undefined;
-    const contentType = pathname.endsWith('.css') ? 'text/css'
-        : pathname.endsWith('.js') ? 'application/javascript'
-        : 'application/octet-stream';
-    return new Response(fs.readFileSync(localPath), {{ headers: {{ 'Content-Type': contentType }} }});
-}});
-
 const dom = new JSDOM(htmlContent, {{
     runScripts: 'dangerously',
     url: {json.dumps(JSDOM_TEST_ORIGIN)},
     pretendToBeVisual: true,
-    resources: 'usable',
-    interceptors: [staticFileInterceptor]
+    resources: 'usable'
 }});
 
 const window = dom.window;

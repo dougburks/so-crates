@@ -1805,6 +1805,75 @@ class TestSmallService(unittest.TestCase):
             self.assertNotIn(f'conn_{name}', counts, 'records, not a connection card')
 
 
+def _write_timed_pcap(path, packets):
+    """write_pcap with each packet's own time: (seconds, packet bytes)."""
+    import struct as _struct
+    with open(path, 'wb') as f:
+        f.write(_struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+        for when, p in packets:
+            f.write(_struct.pack('<IIII', 1700000000 + when, 0, len(p), len(p)) + p)
+
+
+@unittest.skipUnless(HAS_TSHARK, 'tshark not installed')
+class TestSmallServiceEdges(unittest.TestCase):
+    """What the fixture doesn't have: RFC 868's own UDP time request (an
+    empty datagram, which tshark gives no field), and two echo services
+    aimed at each other."""
+
+    def records(self, packets):
+        from tests.protocol_fixtures import _udp_packet
+        with tempfile.TemporaryDirectory() as d:
+            pcap = os.path.join(d, 'edges.pcap')
+            _write_timed_pcap(pcap, [(i, _udp_packet(*p)) for i, p in enumerate(packets)])
+            return [r for r in shark_analyzer.run_tshark(pcap) if r['event_type'] == 'small_service']
+
+    def test_an_empty_udp_time_request(self):
+        import struct as _struct
+        [record] = self.records([('198.51.100.7', '10.1.0.1', 40010, 37, b''),
+                                 ('10.1.0.1', '198.51.100.7', 37, 40010, _struct.pack('!I', 3974800000))])
+        body = record['small_service']
+        self.assertEqual({k: body[k] for k in ('service', 'requests', 'request_bytes', 'responses', 'answered')},
+                         {'service': 'time', 'requests': 1, 'request_bytes': 0, 'responses': 1, 'answered': True})
+        self.assertNotIn('amplification', body)
+        self.assertEqual(record['timestamp'][:19], '2023-11-14T22:13:20', 'the request\'s time, not the answer\'s')
+        from findings import RULES
+        rule = next(r for r in RULES if r.id == "small_service_reflector")
+        self.assertIn('time', rule.detail(body))
+
+    def test_two_echo_services_looping(self):
+        loop = [('10.1.0.1', '10.1.0.2', 7, 7, b'loop'), ('10.1.0.2', '10.1.0.1', 7, 7, b'loop')] * 2
+        [record] = self.records(loop)
+        body = record['small_service']
+        self.assertEqual((body['requests'], body['responses'], body['answered']), (2, 2, True))
+
+
+@unittest.skipUnless(HAS_TSHARK, 'tshark not installed')
+class TestPortControlUnsolicited(unittest.TestCase):
+    """RFC 6887 14.2: a PCP server sends unsolicited MAP responses to the
+    client's address and port when its epoch or address changes - the same
+    flow, long after the request. They're records of their own, not more
+    answers to it."""
+
+    def test_later_responses_are_their_own_records(self):
+        from tests.protocol_fixtures import (CLIENT, PCP_GATEWAY, PCP_GATEWAY_WAN, _pcp_map, _pcp_request,
+                                             _udp_packet)
+        import struct as _struct
+        request = _pcp_request(1, 3600, CLIENT, _pcp_map(17, 3074, 0, '0.0.0.0'))
+        response = (_struct.pack('!BBBBII', 2, 0x81, 0, 0, 3600, 1002) + b'\0' * 12
+                    + _pcp_map(17, 3074, 3074, PCP_GATEWAY_WAN))
+        packets = [(0, _udp_packet(CLIENT, PCP_GATEWAY, 40102, 5351, request)),
+                   (1, _udp_packet(PCP_GATEWAY, CLIENT, 5351, 40102, response))]
+        packets += [(3600 + i, _udp_packet(PCP_GATEWAY, CLIENT, 5351, 40102, response)) for i in range(3)]
+        with tempfile.TemporaryDirectory() as d:
+            pcap = os.path.join(d, 'unsolicited.pcap')
+            _write_timed_pcap(pcap, packets)
+            pcp = [r['pcp'] for r in shark_analyzer.run_tshark(pcap) if r['event_type'] == 'pcp']
+        asked = [b for b in pcp if 'request_bytes' in b]
+        self.assertEqual(len(asked), 1)
+        self.assertEqual((asked[0]['responses'], asked[0]['amplification']), (1, 1.0))
+        self.assertEqual(len([b for b in pcp if 'request_bytes' not in b]), 3)
+
+
 class TestPortControlMessages(unittest.TestCase):
     """shark_protocols._port_control_parse on its own: NAT-PMP and PCP
     messages as scanners and routers send them, and what is neither."""
@@ -1843,8 +1912,32 @@ class TestPortControlMessages(unittest.TestCase):
         from shark_protocols import _internal_address
         for address in ('10.1.0.10', '192.168.1.5', '172.20.0.1', '100.64.0.9', 'fe80::1', 'fd00::5'):
             self.assertTrue(_internal_address(address), address)
-        for address in ('198.51.100.89', '8.8.8.8', '2001:db8::1'):
+        for address in ('198.51.100.89', '8.8.8.8', '::ffff:8.8.8.8'):
             self.assertFalse(_internal_address(address), address)
+        # A LAN's IPv6 clients have global addresses: nothing to judge one by
+        self.assertTrue(_internal_address('2a02:1234::5'))
+
+    def test_an_opcode_natpmp_lacks(self):
+        """A scanner's NAT-PMP opcode 3: the router answers with the
+        header and result 5 - both are NAT-PMP, not 'invalid'."""
+        self.assertEqual(self.parse('0003'), (False, {'version': 'NAT-PMP', 'opcode': 'opcode 3'}))
+        self.assertEqual(self.parse('0083' + '0005' + '0000000a'),
+                         (True, {'version': 'NAT-PMP', 'opcode': 'opcode 3', 'result': 'unsupported opcode',
+                                 'epoch': 10}))
+        self.assertIsNone(self.parse('0083' + '0005'), 'too short for its result and epoch')
+
+    def test_an_ipv4_filter_prefix(self):
+        """RFC 6887 13.3: an IPv4-mapped address's prefix length counts its
+        96 mapping bits - 192.0.2.0/24 is sent as /120."""
+        mapping = ('0201000000000e10' + '00000000000000000000ffff0a01000a' + 'dd4d2977279f09812be8b64e'
+                   + '06000000' + '00160000' + '00000000000000000000ffff00000000')
+        option = '03000014' + '0078' + '0000' + '00000000000000000000ffffc0000200'
+        self.assertEqual(self.parse(mapping + option)[1]['filters'], ['192.0.2.0/24 port 0'])
+
+    def test_an_unknown_pcp_opcodes_data_is_not_read_as_options(self):
+        request = '0205000000000e10' + '00000000000000000000ffff0a01000a' + '01000000'
+        self.assertEqual(self.parse(request)[1],
+                         {'version': 'PCP', 'opcode': 'opcode 5', 'requested_lifetime': 3600, 'client_ip': '10.1.0.10'})
 
 
 @unittest.skipUnless(HAS_TSHARK, 'tshark not installed')
