@@ -55,6 +55,19 @@ def _zircolite_cmd():
     return None
 
 
+def _zircolite_python(zircolite):
+    """The Python to run zircolite (a zircolite.py path) with: the image's
+    venv; else the .venv beside the checkout zircolite.py is in (symlinks
+    followed) - where Zircolite 4's own install, `pdm install` or `uv sync`,
+    puts its dependencies; else python3."""
+    if os.path.isfile(ZIRCOLITE_VENV_PYTHON):
+        return ZIRCOLITE_VENV_PYTHON
+    local = os.path.join(os.path.dirname(os.path.realpath(zircolite)), '.venv', 'bin', 'python3')
+    if os.path.isfile(local):
+        return local
+    return 'python3'
+
+
 def _zircolite_config():
     """Return the first available Zircolite config file path."""
     for path in ZIRCOLITE_CONFIG_PATHS:
@@ -323,7 +336,7 @@ def run_zircolite(log_path, rules_file, output_json, output_db=None, cache_dir=N
     # Write Zircolite's own log file to the analysis directory, not the project root
     zircolite_log = os.path.join(os.path.dirname(output_json), 'zircolite.log')
 
-    python_cmd = ZIRCOLITE_VENV_PYTHON if os.path.isfile(ZIRCOLITE_VENV_PYTHON) else 'python3'
+    python_cmd = _zircolite_python(zircolite)
     try:
         cmd = [
             python_cmd, zircolite,

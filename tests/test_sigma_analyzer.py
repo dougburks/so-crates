@@ -515,6 +515,43 @@ class TestRunSigmaPipelineNeverAllowsNetworkRefresh(unittest.TestCase):
         mock_setup.assert_called_once_with(tmpdir, network_allowed=False)
 
 
+class TestZircolitePython(unittest.TestCase):
+    """Zircolite 4 installs its dependencies in a .venv in its checkout
+    (pdm install, uv sync), not in the system Python."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = d.name
+        self.checkout = os.path.join(self.dir, 'zircolite')
+        os.makedirs(os.path.join(self.checkout, '.venv', 'bin'))
+        self.script = os.path.join(self.checkout, 'zircolite.py')
+        open(self.script, 'w').close()
+        self.venv_python = os.path.join(self.checkout, '.venv', 'bin', 'python3')
+        open(self.venv_python, 'w').close()
+        no_image = unittest.mock.patch('sigma_analyzer.ZIRCOLITE_VENV_PYTHON', os.path.join(self.dir, 'none'))
+        no_image.start()
+        self.addCleanup(no_image.stop)
+
+    def test_the_checkouts_venv(self):
+        self.assertEqual(sigma_analyzer._zircolite_python(self.script), self.venv_python)
+
+    def test_through_a_symlink_on_path(self):
+        link = os.path.join(self.dir, 'zircolite.py')
+        os.symlink(self.script, link)
+        self.assertEqual(sigma_analyzer._zircolite_python(link), self.venv_python)
+
+    def test_python3_without_a_venv(self):
+        os.unlink(self.venv_python)
+        self.assertEqual(sigma_analyzer._zircolite_python(self.script), 'python3')
+
+    def test_the_images_venv_comes_first(self):
+        image = os.path.join(self.dir, 'image-python3')
+        open(image, 'w').close()
+        with unittest.mock.patch('sigma_analyzer.ZIRCOLITE_VENV_PYTHON', image):
+            self.assertEqual(sigma_analyzer._zircolite_python(self.script), image)
+
+
 class TestZircoliteCacheDir(unittest.TestCase):
     """Zircolite 4 keeps its analysis of a ruleset between runs, by default
     under $HOME - which the container's user can't write. The pipeline

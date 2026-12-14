@@ -16,7 +16,13 @@ You'll need these prerequisites:
 - **tcpdump** - for stream carving (`/api/download-stream`) and hexdump extraction (`/api/hexdump-stream`)
 - **tshark** - for ASCII transcript extraction (`/api/ascii-stream`) and exact stream payloads (`/api/raw-stream`, which also carves the flow with tcpdump first), and for adding the protocols Suricata doesn't parse (using Wireshark's editcap and capinfos too, when present)
 - **yara** (optional) - if installed, SO-CRATES scans extracted/uploaded files with YARA rules (baked-in in Docker; otherwise downloaded on demand via the Rules modal). If missing, YARA scanning and File Alerts are skipped (files are still extracted).
-- **Zircolite** (optional) - for Sigma rule detection on log files. SO-CRATES auto-detects if Zircolite is installed and skips log analysis if absent. The Dockerfile bakes in Zircolite v4.11.0, which needs Python 3.12 or newer and installs from [its repository](https://github.com/wagga40/Zircolite) with PDM or uv - it isn't on PyPI.
+- **Zircolite** (optional) - for Sigma rule detection on log files. SO-CRATES auto-detects if Zircolite is installed and skips log analysis if absent. The Dockerfile bakes in Zircolite v4.11.0, which needs Python 3.12 or newer and installs from [its repository](https://github.com/wagga40/Zircolite) with PDM or uv - it isn't on PyPI. To match it locally, check it out in `~/socrates-data/zircolite` (that path whatever `DATA_DIR` is) and install it there; SO-CRATES runs it with the `.venv` that creates:
+
+    ```bash
+    git clone --depth 1 --branch v4.11.0 https://github.com/wagga40/Zircolite.git ~/socrates-data/zircolite
+    cd ~/socrates-data/zircolite && pipx run pdm install --prod
+    ```
+
 - **exiftool** (optional) - for extracting EXIF/media metadata from binary files. If missing, EXIF extraction is silently skipped (the rest of the file analysis still runs).
 - **file** (optional) - for MIME/file-type detection on non-PCAP uploads. If missing, this detection is silently skipped (the rest of the file analysis still runs).
 
