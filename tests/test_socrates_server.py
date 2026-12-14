@@ -7864,11 +7864,23 @@ class TestDockerfile(unittest.TestCase):
                       'suricata-update must be installed from trixie-backports too (security fix, redmine #8633)')
 
     def test_final_stage_uses_runtime_libs_not_dev_headers(self):
-        """Final stage needs the runtime shared libs for lxml's compiled
-        extension (libxml2/libxslt1.1), not the -dev header packages."""
+        """No -dev header packages in the final stage. And no libxslt1.1:
+        lxml's wheels bundle their own libxml2/libxslt, and nothing else in
+        the image uses it (libxml2 stays - tshark needs it anyway)."""
         final_stage = self._dockerfile_final_stage()
-        self.assertIn('libxml2', final_stage, 'Final stage must install the libxml2 runtime library')
-        self.assertIn('libxslt1.1', final_stage, 'Final stage must install the libxslt1.1 runtime library')
+        self.assertNotIn('-dev', final_stage)
+        self.assertNotIn('libxslt', final_stage)
+
+    def test_zircolite_venv_native_libraries_stripped(self):
+        """PyPI's wheels ship debug symbols (~21MB of the venv); they're
+        stripped in the builder stage - and the native kernel and
+        dependencies are imported after the strip, so a library the strip
+        broke fails the build instead of a log analysis."""
+        with open(DOCKERFILE, 'r') as f:
+            content = f.read()
+        strip = content.index('-exec strip --strip-unneeded {} +')
+        self.assertLess(content.index('pdm sync --prod'), strip)
+        self.assertLess(strip, content.index("select_flatten_kernel('cython'); import duckdb"))
 
     def test_dockerfile_venv_is_not_writable_by_the_app_user(self):
         """The Zircolite venv stays root-owned, like the rest of the image:

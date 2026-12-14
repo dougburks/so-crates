@@ -27,8 +27,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # own in /tmp, so it never lands in the one the final stage copies. Installing
 # the project compiles the flattening kernel beside its source
 # (zircolite/_flatten_native.*.so); ZIRCOLITE_REQUIRE_NATIVE=1 fails the build
-# rather than silently falling back to the slower Python kernel, and the
-# select_flatten_kernel('cython') check confirms the venv's Python loads it.
+# rather than silently falling back to the slower Python kernel. Most wheels
+# on PyPI ship their native libraries with debug symbols; stripping them
+# takes ~21MB off the venv. The select_flatten_kernel('cython') check, after
+# the strip, confirms the venv's Python still loads the kernel and the
+# native dependencies.
 RUN git clone --depth 1 --branch v4.11.0 \
     https://github.com/wagga40/Zircolite.git /usr/local/lib/zircolite && \
     rm -rf /usr/local/lib/zircolite/.git && \
@@ -38,8 +41,10 @@ RUN git clone --depth 1 --branch v4.11.0 \
     cd /usr/local/lib/zircolite && \
     VIRTUAL_ENV=/usr/local/lib/zircolite-venv PDM_CHECK_UPDATE=false ZIRCOLITE_REQUIRE_NATIVE=1 \
     /tmp/pdm/bin/pdm sync --prod && \
-    /usr/local/lib/zircolite-venv/bin/python3 -c "from zircolite.streaming import select_flatten_kernel; select_flatten_kernel('cython')" && \
     /usr/local/lib/zircolite-venv/bin/pip uninstall -y pip && \
+    find /usr/local/lib/zircolite-venv /usr/local/lib/zircolite/zircolite -name '*.so*' -type f \
+    -exec strip --strip-unneeded {} + && \
+    /usr/local/lib/zircolite-venv/bin/python3 -c "from zircolite.streaming import select_flatten_kernel; select_flatten_kernel('cython'); import duckdb, lxml.etree, orjson, evtx, pyroaring, ahocorasick, regex" && \
     rm -rf /tmp/pdm /root/.cache /usr/local/lib/zircolite/build \
     /usr/local/lib/zircolite/rules /usr/local/lib/zircolite/gui \
     /usr/local/lib/zircolite/pics /usr/local/lib/zircolite/tests \
@@ -277,7 +282,6 @@ RUN echo "deb http://deb.debian.org/debian trixie-backports main" > /etc/apt/sou
     file \
     libimage-exiftool-perl \
     libxml2 \
-    libxslt1.1 \
     && apt-get install -y --no-install-recommends -t trixie-backports suricata suricata-update \
     && rm -rf /var/lib/apt/lists/*
 
