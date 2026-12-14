@@ -34,8 +34,10 @@
   (Sysmon's `ProcessId` keeps its own), and auditd's IDs are lowercase,
   with their names in fields such as `UIDEnriched`. Its analysis of a
   ruleset is kept in the data directory (`zircolite-cache/`), so each
-  log after the first starts about two seconds sooner. The container
-  image grows by about 70 MB
+  log after the first starts about two seconds sooner. Zircolite takes
+  about 45 MB more of the container image
+- **D3** is updated to v7.9.2 - updates to the libraries it's built
+  from; the Sankey Diagram and Traffic Map draw as before
 
 ## 5.4.0
 
