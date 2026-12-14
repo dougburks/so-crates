@@ -13,7 +13,17 @@ It uploads a lab capture, waits for tshark's records, and saves into
 
 The labs, one per release's video:
 
-- building-lab.pcap (5.4, the default): a KNX gateway (knxd) and a
+- router-lab.pcap (5.5, the default): a home router (10.20.70.1, its WAN
+  203.0.113.5) running xinetd's echo, daytime, chargen and time over UDP
+  and TCP, and miniupnpd's NAT-PMP and PCP. Its LAN maps ports the
+  ordinary way (a PC's BitTorrent port over NAT-PMP, a console's over
+  PCP); an attacker on the internet (198.51.100.89) gets its public
+  address, maps RDP to itself, asks PCP to map it for an inside host
+  (THIRD_PARTY), and probes the small services for reflectors - chargen
+  answers 1 byte with 1,024. Run in containers and re-addressed; the
+  scripts are in the release's video folder (build/lab). The up-close
+  record is the RDP mapping (--record pcp).
+- building-lab.pcap (5.4): a KNX gateway (knxd) and a
   WS-Discovery printer (wsdd2) on 10.20.60.x, and an attacker (.66) that
   searches for and describes the gateway, tunnels in to write group
   addresses, tunnels again to program and reset device 1.1.5, and probes
@@ -26,7 +36,7 @@ The labs, one per release's video:
 video.html's highlight boxes sit at fixed places on these screens. If the
 UI moved a row or a card, positions.py prints where they are now.
 
-Usage: python3 scripts/social_video/capture.py [--base-url URL] [--out DIR] [--lab PCAP] [--record knxip|irc]
+Usage: python3 scripts/social_video/capture.py [--base-url URL] [--out DIR] [--lab PCAP] [--record pcp|knxip|irc]
 """
 import argparse
 import asyncio
@@ -73,7 +83,8 @@ def upload(api, path):
 
 # The record each lab's up-close scene expands: its section, the text that
 # picks its row, and the cell whose pivot menu has Expand Row
-RECORDS = {'knxip': ('section-knxip', '41000', 6), 'irc': ('section-irc', 'USA|83621', 6)}
+RECORDS = {'pcp': ('section-pcp', '41003', 6), 'knxip': ('section-knxip', '41000', 6),
+           'irc': ('section-irc', 'USA|83621', 6)}
 
 
 async def capture(base_url, md5, shots, record):
@@ -128,8 +139,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--base-url', default='http://127.0.0.1:8000/socrates.html')
     parser.add_argument('--out', default=None, help='the release\'s video folder (default ~/Videos/so-crates-<version>-social)')
-    parser.add_argument('--lab', default=os.path.join(HERE, 'building-lab.pcap'), help='the lab capture')
-    parser.add_argument('--record', default='knxip', choices=sorted(RECORDS), help="the up-close scene's record")
+    parser.add_argument('--lab', default=os.path.join(HERE, 'router-lab.pcap'), help='the lab capture')
+    parser.add_argument('--record', default='pcp', choices=sorted(RECORDS), help="the up-close scene's record")
     args = parser.parse_args()
     out = args.out or default_out()
     shots = os.path.join(out, 'shots')
