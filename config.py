@@ -124,4 +124,11 @@ SHARK_BACKGROUND_MAX_BYTES = 250 * 1024 * 1024
 SHARK_MEMORY_CHECK_SECONDS = 0.5
 
 # Thresholds
+# A .phase or .error older than this was left by a server that died
+# mid-run. A running analysis's .phase is touched every
+# PHASE_HEARTBEAT_SECONDS (suricata_analyzer._beat), so however long its
+# import takes it never looks that old - until PHASE_HEARTBEAT_MAX_SECONDS,
+# a backstop for a phase the code failed to clear.
 STALE_THRESHOLD_SECONDS = 600              # 10 minutes
+PHASE_HEARTBEAT_SECONDS = 60
+PHASE_HEARTBEAT_MAX_SECONDS = 6 * 3600

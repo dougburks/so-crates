@@ -32,9 +32,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # takes ~21MB off the venv. scripts/check_zircolite_venv.py, after the strip,
 # confirms the venv's Python still loads the kernel and every native library
 # (the final stage runs it again, against its own runtime libraries).
+#
+# The tag is checked against the commit it named when this version was
+# tested: a tag can be moved to other code, a commit can't.
 COPY scripts/check_zircolite_venv.py /tmp/check_zircolite_venv.py
 RUN git clone --depth 1 --branch v4.11.0 \
     https://github.com/wagga40/Zircolite.git /usr/local/lib/zircolite && \
+    { test "$(git -C /usr/local/lib/zircolite rev-parse HEAD)" = b5e15df09eb0e1eb9d812b36a11a8ecef97817e3 || \
+      { echo "Zircolite's v4.11.0 tag no longer names the commit tested - check it before building" >&2; exit 1; }; } && \
     rm -rf /usr/local/lib/zircolite/.git && \
     python3 -m venv /tmp/pdm && \
     /tmp/pdm/bin/pip install --no-cache-dir pdm==2.29.8 && \

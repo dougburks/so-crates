@@ -1348,18 +1348,71 @@ def find_extracted_file(dir_path, sha256):
     return path
 
 
+# Analyses whose .phase this server keeps fresh: dir -> when its phase was
+# first set. A .phase is only written when a phase starts, and the
+# importing and logs phases have no time limit - a big eve.json or log
+# could take longer than config.STALE_THRESHOLD_SECONDS, and a status poll
+# then took it for one left by a server that died: reported ready with a
+# half-built events.db (and its counts cached), and allowed reanalyze and
+# delete while the import was still writing. A server that dies stops
+# beating, so a dead run's .phase still goes stale as before.
+_phase_heartbeats = {}
+_phase_heartbeats_lock = threading.Lock()
+_phase_heartbeat_thread = None
+
+
+def _beat(now=None):
+    """Touch every running analysis's .phase - see _phase_heartbeats."""
+    now = time.time() if now is None else now
+    with _phase_heartbeats_lock:
+        running = list(_phase_heartbeats.items())
+    for dir_path, started in running:
+        if now - started > config.PHASE_HEARTBEAT_MAX_SECONDS:
+            # A phase the code failed to clear: let it go stale
+            _forget_phase(dir_path)
+            continue
+        try:
+            os.utime(os.path.join(dir_path, '.phase'))
+        except FileNotFoundError:
+            _forget_phase(dir_path)     # cleared, or its analysis deleted
+        except OSError:
+            pass
+
+
+def _heartbeat_loop():
+    while True:
+        time.sleep(config.PHASE_HEARTBEAT_SECONDS)
+        try:
+            _beat()
+        except Exception as e:      # noqa: BLE001 - the loop must survive
+            print(f'Warning: analysis heartbeat failed: {e}')
+
+
+def _forget_phase(dir_path):
+    with _phase_heartbeats_lock:
+        _phase_heartbeats.pop(os.path.abspath(dir_path), None)
+
+
 def _set_phase(dir_path, phase):
-    """Write the current analysis phase to the .phase file."""
+    """Write the current analysis phase to the .phase file, and keep it
+    fresh until it's cleared (_beat)."""
+    global _phase_heartbeat_thread
     phase_file = os.path.join(dir_path, '.phase')
     try:
         with open(phase_file, 'w') as f:
             f.write(phase)
     except OSError:
-        pass
+        return
+    with _phase_heartbeats_lock:
+        _phase_heartbeats.setdefault(os.path.abspath(dir_path), time.time())
+        if _phase_heartbeat_thread is None:
+            _phase_heartbeat_thread = threading.Thread(target=_heartbeat_loop, name='phase-heartbeat', daemon=True)
+            _phase_heartbeat_thread.start()
 
 
 def _clear_phase(dir_path):
     """Remove the .phase file to indicate analysis is complete."""
+    _forget_phase(dir_path)
     phase_file = os.path.join(dir_path, '.phase')
     try:
         if os.path.exists(phase_file):

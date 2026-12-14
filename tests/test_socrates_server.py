@@ -7816,6 +7816,18 @@ class TestDockerfile(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), config.ZIRCOLITE_VERSION)
 
+    def test_zircolite_tag_checked_against_its_commit(self):
+        """A tag can be moved to other code: the build checks the clone is
+        the commit that was tested, before anything from it runs - and its
+        message names the version it checks."""
+        with open(DOCKERFILE, 'r') as f:
+            content = f.read()
+        m = re.search(r'rev-parse HEAD\)" = ([0-9a-f]{40}) \|\|', content)
+        self.assertIsNotNone(m, 'the Zircolite clone must be checked against a full commit hash')
+        self.assertLess(content.index('--branch v'), m.start())
+        self.assertLess(m.start(), content.index('pdm sync --prod'))
+        self.assertIn(f"Zircolite's v{config.ZIRCOLITE_VERSION} tag no longer names the commit tested", content)
+
     def test_every_app_module_copied_into_image(self):
         """A top-level module missing from the final stage's COPY line only
         fails at import time inside the built image - catch it here."""
@@ -9182,3 +9194,62 @@ class TestUploadWhileAnalyzing(unittest.TestCase):
         socrates._write_name_if_missing(self.dir, 'upload.evtx')
         with open(os.path.join(self.dir, 'name.txt')) as f:
             self.assertEqual(f.read(), 'My renamed analysis')
+
+
+class TestPhaseHeartbeat(unittest.TestCase):
+    """REGRESSION: .phase was written only when a phase started, so an
+    import running past config.STALE_THRESHOLD_SECONDS looked like one left
+    by a dead server - reported ready with a half-built events.db. A
+    running analysis's .phase is now touched every minute until cleared."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.phase = os.path.join(self.dir, '.phase')
+
+    def tearDown(self):
+        import suricata_analyzer
+        suricata_analyzer._forget_phase(self.dir)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _age(self, seconds):
+        old = time.time() - seconds
+        os.utime(self.phase, (old, old))
+
+    def test_a_running_phase_stays_fresh_past_the_threshold(self):
+        import config
+        import suricata_analyzer
+        suricata_analyzer._set_phase(self.dir, 'importing')
+        self._age(config.STALE_THRESHOLD_SECONDS + 60)
+        suricata_analyzer._beat()
+        self.assertEqual(suricata_analyzer.read_phase(self.dir), 'importing')
+
+    def test_without_a_beat_the_old_rule_still_applies(self):
+        """A server that died stops beating: its .phase goes stale."""
+        import config
+        import suricata_analyzer
+        with open(self.phase, 'w') as f:
+            f.write('importing')
+        self._age(config.STALE_THRESHOLD_SECONDS + 60)
+        suricata_analyzer._beat()
+        self.assertIsNone(suricata_analyzer.read_phase(self.dir))
+
+    def test_clearing_stops_the_beat_and_never_recreates_the_file(self):
+        import suricata_analyzer
+        suricata_analyzer._set_phase(self.dir, 'logs')
+        suricata_analyzer._clear_phase(self.dir)
+        suricata_analyzer._beat()
+        self.assertFalse(os.path.exists(self.phase))
+        self.assertNotIn(os.path.abspath(self.dir), suricata_analyzer._phase_heartbeats)
+
+    def test_a_phase_never_cleared_goes_stale_after_the_cap(self):
+        import config
+        import suricata_analyzer
+        suricata_analyzer._set_phase(self.dir, 'logs')
+        self._age(config.STALE_THRESHOLD_SECONDS + 60)
+        suricata_analyzer._beat(now=time.time() + config.PHASE_HEARTBEAT_MAX_SECONDS + 1)
+        self.assertNotIn(os.path.abspath(self.dir), suricata_analyzer._phase_heartbeats)
+        self.assertIsNone(suricata_analyzer.read_phase(self.dir))
+
+    def test_the_beat_is_well_inside_the_threshold(self):
+        import config
+        self.assertLess(config.PHASE_HEARTBEAT_SECONDS * 3, config.STALE_THRESHOLD_SECONDS)

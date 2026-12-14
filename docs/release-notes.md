@@ -35,7 +35,9 @@
   with their names in fields such as `UIDEnriched`. Its analysis of a
   ruleset is kept in the data directory (`zircolite-cache/`), so each
   log after the first starts about two seconds sooner. Zircolite takes
-  about 45 MB more of the container image
+  about 45 MB more of the container image. The image build checks it
+  gets the exact Zircolite commit that was tested, and that every native
+  library in its environment loads
 - **D3** is updated to v7.9.2 - updates to the libraries it's built
   from. The Sankey Diagram may stack a column's nodes in a different
   order than before; the flows and counts are the same
@@ -60,6 +62,10 @@
 - Updating the Suricata rules replaces each file whole, so an analysis
   starting during the update can't read a half-written `suricata.yaml`
   or rules file
+- An analysis whose import takes more than ten minutes (a big capture's
+  events, a big log) is no longer taken for one a stopped server left
+  behind: it was shown as finished, with only the events imported so
+  far, and could be reanalyzed or deleted while it was still writing
 
 ## 5.4.0
 
