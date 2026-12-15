@@ -46,8 +46,9 @@ SHARK_RUN_TIMEOUT = 1800                   # 30 minutes max for one tshark run -
 STALE_TMP_SECONDS = 2 * 3600               # what a dead server left in /tmp is removed at startup once this old (storage.cleanup_stale_tmp) - well past the longest anything there lives, a tshark run's folder (SHARK_RUN_TIMEOUT, plus the 10 minutes the build gets after it)
 
 # Sigma / Zircolite
-ZIRCOLITE_VERSION = '3.7.1'
+ZIRCOLITE_VERSION = '4.11.0'
 SIGMA_RULES_SUBDIR = 'sigma-rules'
+ZIRCOLITE_CACHE_SUBDIR = 'zircolite-cache'  # Zircolite's analysis of a ruleset's SQL, kept between runs (~2 s off each log analysis); its own default is under $HOME, which the container's user can't write
 
 # Rules freshness
 # Zircolite-Rules-v2 and Emerging Threats Open both ship (roughly) daily;
@@ -61,12 +62,13 @@ SIGMA_RULES_SUBDIR = 'sigma-rules'
 # YARA a few days before its own release cadence would strictly warrant.
 # It's the single source of truth for "how old is too old", read by:
 #   - get_suricata_rules_info()/get_yara_rules_info()/get_sigma_rules_info()
-#     ('stale' field), which drives both static/socrates.js's opt-in
-#     checkForStaleRules() notification and the Rules modal's own
-#     amber-date warning (isRulesetStale()/formatDateSpan(), which read it
-#     via /api/rules-info's staleThresholdHours rather than hardcoding
-#     their own separate threshold - the two used to disagree, 24h vs a
-#     30-day frontend-only constant, until they were unified here).
+#     ('stale' field, for API consumers - the frontend no longer reads it)
+#   - /api/rules-info's staleThresholdHours, the default behind both
+#     static/socrates.js's opt-in checkForStaleRules() notification and the
+#     Rules modal's amber-date warning (isRulesetStale(), through
+#     _resolveStaleThresholdHours(), which a per-browser override in the
+#     Rules modal can replace) - they used to disagree, 24h vs a 30-day
+#     frontend-only constant, until they were unified here.
 # Note: is_file_stale(rules_file, RULES_MAX_AGE_HOURS) is also still
 # computed inside setup_yara_rules()/setup_sigma_rules() to decide whether
 # to attempt an actual network refresh, but as of the network-consent
@@ -122,4 +124,11 @@ SHARK_BACKGROUND_MAX_BYTES = 250 * 1024 * 1024
 SHARK_MEMORY_CHECK_SECONDS = 0.5
 
 # Thresholds
+# A .phase or .error older than this was left by a server that died
+# mid-run. A running analysis's .phase is touched every
+# PHASE_HEARTBEAT_SECONDS (suricata_analyzer._beat), so however long its
+# import takes it never looks that old - until PHASE_HEARTBEAT_MAX_SECONDS,
+# a backstop for a phase the code failed to clear.
 STALE_THRESHOLD_SECONDS = 600              # 10 minutes
+PHASE_HEARTBEAT_SECONDS = 60
+PHASE_HEARTBEAT_MAX_SECONDS = 6 * 3600

@@ -294,8 +294,8 @@ def _default_sample_url():
 
 
 def _prewarm_sample_analysis(base_url):
-    """Trigger the same /api/load-url request the recorded 'Sample pcap
-    file' click below will make, and block until Suricata/YARA/Sigma
+    """Trigger the same /api/load-url request the recorded URL box's Go
+    click below will make, and block until Suricata/YARA/Sigma
     finish, before recording starts - so that click hits
     _commit_file_or_return_ready's dedup fast path (see socrates.py) and
     resolves in a second or two instead of however long the real analysis
@@ -427,7 +427,7 @@ async def main(base_url):
         # different card once the click showed or hid one (the
         # Acknowledged Alerts card), so "Viewing FILE INFO" pointed at an
         # empty spot in the first section.
-        sections = await page.locator('.stat-card:not(.stat-disabled):not(.stat-card-collapsed)').evaluate_all(
+        sections = await page.locator('.stat-card:not(.stat-card-collapsed)').evaluate_all(
             "cards => cards.map(c => c.dataset.section)")
         for section in sections:
             card = page.locator(f'.stat-card[data-section="{section}"]')

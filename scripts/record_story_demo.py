@@ -339,8 +339,8 @@ async def main(base_url):
             await point_to(page, finding)
             await page.wait_for_timeout(5000)
 
-            await caption(page, "And Connections lists every connection by protocol - the IRC\n"
-                                "channel the bot joined, which tshark named but nothing parsed")
+            await caption(page, "And the IRC channel the bot joined - which Suricata doesn't parse\n"
+                                "but tshark does - its topic carrying the operator's command")
             await page.locator('.stat-card', has_text='IRC').first.click()
             await page.wait_for_timeout(1200)
             irc = page.locator('.stat-card', has_text='IRC').first

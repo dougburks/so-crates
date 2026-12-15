@@ -1393,6 +1393,114 @@ def write_wsd_pcap(path):
     write_pcap(path, wsd_packets())
 
 
+# ---------------------------------------------------------------- Small services (echo, daytime, chargen, time)
+#
+# Shaped on the internet scanners' probes in malware-traffic-analysis.net's
+# web server captures and on what an old router's small servers answer.
+# SMALL_SCANNER sends SMALL_ROUTER one UDP datagram for each of chargen
+# (answered with 7 lines), echo (bounced back), daytime and time (each
+# answered with its clock), and SMALL_QUIET a chargen probe nothing
+# answers. CLIENT connects to SMALL_ROUTER's TCP daytime and chargen.
+
+SMALL_ROUTER, SMALL_QUIET, SMALL_SCANNER = '10.1.0.140', '10.1.0.141', '198.51.100.88'
+SMALL_DAYTIME = b'Monday, December 14, 2026 10:15:00-PST\r\n'
+SMALL_TIME = 1797261300          # 2026-12-14T15:15:00Z, as a Unix time
+_CHARGEN_RING = bytes(range(33, 127))
+
+
+def _chargen_lines(count, start=0):
+    return b''.join(bytes(_CHARGEN_RING[(start + i + j) % len(_CHARGEN_RING)] for j in range(72)) + b'\r\n'
+                    for i in range(count))
+
+
+def small_service_packets():
+    time_answer = struct.pack('!I', SMALL_TIME + 2208988800)
+    udp = [(SMALL_SCANNER, SMALL_ROUTER, 40001, 19, b'\x00'), (SMALL_ROUTER, SMALL_SCANNER, 19, 40001, _chargen_lines(7)),
+           (SMALL_SCANNER, SMALL_ROUTER, 40002, 7, b'shadowserver echo test\n'),
+           (SMALL_ROUTER, SMALL_SCANNER, 7, 40002, b'shadowserver echo test\n'),
+           (SMALL_SCANNER, SMALL_ROUTER, 40003, 13, b'\n'), (SMALL_ROUTER, SMALL_SCANNER, 13, 40003, SMALL_DAYTIME),
+           (SMALL_SCANNER, SMALL_ROUTER, 40004, 37, b'\n'), (SMALL_ROUTER, SMALL_SCANNER, 37, 40004, time_answer),
+           (SMALL_SCANNER, SMALL_QUIET, 40005, 19, b'\x00')]
+    return ([_udp_packet(*p) for p in udp]
+            + tcp_segments(CLIENT, SMALL_ROUTER, 41700, 13, [(False, SMALL_DAYTIME)])
+            + tcp_segments(CLIENT, SMALL_ROUTER, 41701, 19, [(False, _chargen_lines(2)), (False, _chargen_lines(2, 2))]))
+
+
+def write_small_service_pcap(path):
+    write_pcap(path, small_service_packets())
+
+
+# ---------------------------------------------------------------- NAT-PMP and PCP
+#
+# Shaped on miniupnpd's NAT-PMP and PCP answers and on the internet
+# scanners' probes in malware-traffic-analysis.net's web server captures.
+# On the LAN, CLIENT asks PCP_GATEWAY (10.1.0.1) for its external address,
+# to map TCP 51413 (twice - NAT-PMP retries), to MAP UDP 3074 over PCP, and
+# to delete the TCP mapping; the gateway announces its address to
+# 224.0.0.1:5350. From the internet, PCP_SCANNER asks the gateway's WAN
+# address (PCP_GATEWAY_WAN) for its external address (padded to 4 bytes)
+# and to map TCP 3389, both granted; sends PCP_OTHER a PCP ANNOUNCE, which
+# it answers with NAT-PMP's unsupported version, and a TFTP read request;
+# and sends PCP_QUIET a NAT-PMP request and a PCP MAP with a THIRD_PARTY
+# option, neither answered.
+
+PCP_GATEWAY, PCP_GATEWAY_WAN, PCP_OTHER, PCP_QUIET = '10.1.0.1', '203.0.113.5', '203.0.113.9', '203.0.113.10'
+PCP_SCANNER = '198.51.100.89'
+PCP_NONCE = bytes.fromhex('dd4d2977279f09812be8b64e')
+
+
+def _mapped4(address):
+    return b'\0' * 10 + b'\xff\xff' + socket.inet_aton(address)
+
+
+def _natpmp_map(op, internal, external, lifetime):
+    return struct.pack('!BBHHHI', 0, op, 0, internal, external, lifetime)
+
+
+def _natpmp_reply(op, result, epoch, rest):
+    return struct.pack('!BBHI', 0, 128 + op, result, epoch) + rest
+
+
+def _pcp_request(op, lifetime, client, body=b'', options=b''):
+    return struct.pack('!BBHI', 2, op, 0, lifetime) + _mapped4(client) + body + options
+
+
+def _pcp_map(proto, internal, external, address):
+    return PCP_NONCE + struct.pack('!B3xHH', proto, internal, external) + _mapped4(address)
+
+
+def pcp_packets():
+    gateway_address = socket.inet_aton(PCP_GATEWAY_WAN)
+    pcp_map = _pcp_request(1, 3600, CLIENT, _pcp_map(17, 3074, 0, '0.0.0.0'))
+    pcp_mapped = (struct.pack('!BBBBII', 2, 0x81, 0, 0, 3600, 1002) + b'\0' * 12
+                  + _pcp_map(17, 3074, 3074, PCP_GATEWAY_WAN))
+    third_party = struct.pack('!BBH', 1, 0, 16) + _mapped4(CLIENT)
+    udp = [(CLIENT, PCP_GATEWAY, 40100, 5351, b'\x00\x00'),
+           (PCP_GATEWAY, CLIENT, 5351, 40100, _natpmp_reply(0, 0, 1000, gateway_address)),
+           (CLIENT, PCP_GATEWAY, 40101, 5351, _natpmp_map(2, 51413, 51413, 7200)),
+           (CLIENT, PCP_GATEWAY, 40101, 5351, _natpmp_map(2, 51413, 51413, 7200)),
+           (PCP_GATEWAY, CLIENT, 5351, 40101, _natpmp_reply(2, 0, 1001, struct.pack('!HHI', 51413, 51413, 7200))),
+           (CLIENT, PCP_GATEWAY, 40102, 5351, pcp_map), (PCP_GATEWAY, CLIENT, 5351, 40102, pcp_mapped),
+           (CLIENT, PCP_GATEWAY, 40103, 5351, _natpmp_map(2, 51413, 0, 0)),
+           (PCP_GATEWAY, CLIENT, 5351, 40103, _natpmp_reply(2, 0, 1003, struct.pack('!HHI', 51413, 0, 0))),
+           (PCP_GATEWAY, '224.0.0.1', 5351, 5350, _natpmp_reply(0, 0, 1004, gateway_address)),
+           (PCP_SCANNER, PCP_GATEWAY_WAN, 40200, 5351, b'\x00\x00\x00\x00'),
+           (PCP_GATEWAY_WAN, PCP_SCANNER, 5351, 40200, _natpmp_reply(0, 0, 1005, gateway_address)),
+           (PCP_SCANNER, PCP_GATEWAY_WAN, 40201, 5351, _natpmp_map(2, 3389, 3389, 600)),
+           (PCP_GATEWAY_WAN, PCP_SCANNER, 5351, 40201, _natpmp_reply(2, 0, 1006, struct.pack('!HHI', 3389, 3389, 600))),
+           (PCP_SCANNER, PCP_OTHER, 40202, 5351, _pcp_request(0, 0, '0.0.0.0')),
+           (PCP_OTHER, PCP_SCANNER, 5351, 40202, _natpmp_reply(0, 1, 5, b'\0' * 4)),
+           (PCP_SCANNER, PCP_OTHER, 40203, 5351, b'\x00\x01hello.txt\x00netascii\x00'),
+           (PCP_SCANNER, PCP_QUIET, 40204, 5351, b'\x00\x00'),
+           (PCP_SCANNER, PCP_QUIET, 40205, 5351, _pcp_request(1, 600, '0.0.0.0', _pcp_map(6, 22, 22, '0.0.0.0'),
+                                                              third_party))]
+    return [_udp_packet(*p) for p in udp]
+
+
+def write_pcp_pcap(path):
+    write_pcap(path, pcp_packets())
+
+
 # ---------------------------------------------------------------- KNXnet/IP
 #
 # KNX_GATEWAY is an IP interface, 1.1.250 on the bus. KNX_SCANNER asks it

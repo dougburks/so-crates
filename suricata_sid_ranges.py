@@ -33,8 +33,9 @@ that re-deriving this table (same method) may be due.
 # above it, since a linear "first range containing sid wins" scan can't be
 # fixed by reordering once a range is genuinely unbounded: an unbounded
 # entry absorbs every sid above its floor regardless of scan position,
-# including ranges listed after it. abuse.ch/urlhaus IS a live,
-# daily-growing counter with no natural ceiling, but three curated ranges
+# including ranges listed after it. abuse.ch/urlhaus was a live,
+# daily-growing counter with no natural ceiling (retired since 5.0.1, see
+# RETIRED_SOURCES), but three curated ranges
 # sit numerically above its floor (oisf/trafficid at 300000000+,
 # abuse.ch/feodotracker and abuse.ch/sslbl-* at 900000000+) - giving it
 # max=None would silently swallow all three. Instead it gets a concrete,

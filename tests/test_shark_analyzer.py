@@ -1742,6 +1742,285 @@ class TestKNXnetIP(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_TSHARK, 'tshark not installed')
+class TestSmallService(unittest.TestCase):
+    """tests/protocol_fixtures.write_small_service_pcap: one record per flow
+    to echo, daytime, chargen or time - with what Suricata 8.0.8 logged for
+    the capture (tests/data/small_service_fixture.eve.json): flows it gives
+    no protocol."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.protocol_fixtures import write_small_service_pcap
+        cls.tmpdir = tempfile.mkdtemp()
+        cls.pcap = os.path.join(cls.tmpdir, 'small.pcap')
+        write_small_service_pcap(cls.pcap)
+        cls.records = shark_analyzer.run_tshark(cls.pcap)
+        cls.by_port = {r['src_port']: r['small_service'] for r in cls.records if r['event_type'] == 'small_service'}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
+
+    def test_udp_reflectors_and_their_amplification(self):
+        chargen, echo = self.by_port[40001], self.by_port[40002]
+        self.assertEqual({k: chargen[k] for k in ('service', 'transport', 'request_bytes', 'response_bytes',
+                                                   'answered', 'amplification')},
+                         {'service': 'chargen', 'transport': 'udp', 'request_bytes': 1, 'response_bytes': 518,
+                          'answered': True, 'amplification': 518.0})
+        self.assertTrue(chargen['answer'].startswith('!"#$%&'))
+        self.assertEqual((echo['sent'], echo['answer'], echo['amplification']),
+                         ('shadowserver echo test.', 'shadowserver echo test.', 1.0))
+
+    def test_the_clocks_daytime_and_time_answer_with(self):
+        self.assertEqual(self.by_port[40003]['answer'], 'Monday, December 14, 2026 10:15:00-PST')
+        self.assertEqual(self.by_port[40004]['answer'], '2026-12-14T15:15:00Z')
+
+    def test_an_unanswered_probe(self):
+        self.assertEqual({k: self.by_port[40005][k] for k in ('service', 'sent', 'answered')},
+                         {'service': 'chargen', 'sent': '.', 'answered': False})
+        self.assertNotIn('amplification', self.by_port[40005])
+
+    def test_tcp_services_get_no_amplification(self):
+        daytime, chargen = self.by_port[41700], self.by_port[41701]
+        self.assertEqual((daytime['transport'], daytime['answer'], daytime['answered']),
+                         ('tcp', 'Monday, December 14, 2026 10:15:00-PST', True))
+        self.assertEqual((chargen['responses'], chargen['response_bytes']), (2, 296))
+        self.assertNotIn('amplification', chargen)
+
+    def test_the_merge_adds_the_records(self):
+        from scripts.compare_shark_suricata import compare
+        report = compare(_load_eve('small_service_fixture.eve.json'), self.records)['flow']
+        self.assertEqual((report['matched'], report['differences']), (7, []))
+        d = os.path.join(self.tmpdir, 'analysis')
+        os.makedirs(d)
+        shutil.copy(self.pcap, d)
+        events_db = os.path.join(d, 'events.db')
+        db.create_sqlite_db(events_db, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data',
+                                                    'small_service_fixture.eve.json'))
+        self.assertTrue(shark_analyzer.build(d, os.path.join(d, 'small.pcap')))
+        shark_analyzer.merge(d)
+        counts = db.get_event_types_sqlite(events_db)
+        self.assertEqual(counts.get('small_service'), 7)
+        for name in ('echo', 'daytime', 'chargen', 'time'):
+            self.assertNotIn(f'conn_{name}', counts, 'records, not a connection card')
+
+
+def _write_timed_pcap(path, packets):
+    """write_pcap with each packet's own time: (seconds, packet bytes)."""
+    import struct as _struct
+    with open(path, 'wb') as f:
+        f.write(_struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+        for when, p in packets:
+            f.write(_struct.pack('<IIII', 1700000000 + when, 0, len(p), len(p)) + p)
+
+
+@unittest.skipUnless(HAS_TSHARK, 'tshark not installed')
+class TestSmallServiceEdges(unittest.TestCase):
+    """What the fixture doesn't have: RFC 868's own UDP time request (an
+    empty datagram, which tshark gives no field), and two echo services
+    aimed at each other."""
+
+    def records(self, packets):
+        from tests.protocol_fixtures import _udp_packet
+        with tempfile.TemporaryDirectory() as d:
+            pcap = os.path.join(d, 'edges.pcap')
+            _write_timed_pcap(pcap, [(i, _udp_packet(*p)) for i, p in enumerate(packets)])
+            return [r for r in shark_analyzer.run_tshark(pcap) if r['event_type'] == 'small_service']
+
+    def test_an_empty_udp_time_request(self):
+        import struct as _struct
+        [record] = self.records([('198.51.100.7', '10.1.0.1', 40010, 37, b''),
+                                 ('10.1.0.1', '198.51.100.7', 37, 40010, _struct.pack('!I', 3974800000))])
+        body = record['small_service']
+        self.assertEqual({k: body[k] for k in ('service', 'requests', 'request_bytes', 'responses', 'answered')},
+                         {'service': 'time', 'requests': 1, 'request_bytes': 0, 'responses': 1, 'answered': True})
+        self.assertNotIn('amplification', body)
+        self.assertEqual(record['timestamp'][:19], '2023-11-14T22:13:20', 'the request\'s time, not the answer\'s')
+        from findings import RULES
+        rule = next(r for r in RULES if r.id == "small_service_reflector")
+        self.assertIn('time', rule.detail(body))
+
+    def test_two_echo_services_looping(self):
+        loop = [('10.1.0.1', '10.1.0.2', 7, 7, b'loop'), ('10.1.0.2', '10.1.0.1', 7, 7, b'loop')] * 2
+        [record] = self.records(loop)
+        body = record['small_service']
+        self.assertEqual((body['requests'], body['responses'], body['answered']), (2, 2, True))
+
+
+@unittest.skipUnless(HAS_TSHARK, 'tshark not installed')
+class TestPortControlUnsolicited(unittest.TestCase):
+    """RFC 6887 14.2: a PCP server sends unsolicited MAP responses to the
+    client's address and port when its epoch or address changes - the same
+    flow, long after the request. They're records of their own, not more
+    answers to it."""
+
+    def test_later_responses_are_their_own_records(self):
+        from tests.protocol_fixtures import (CLIENT, PCP_GATEWAY, PCP_GATEWAY_WAN, _pcp_map, _pcp_request,
+                                             _udp_packet)
+        import struct as _struct
+        request = _pcp_request(1, 3600, CLIENT, _pcp_map(17, 3074, 0, '0.0.0.0'))
+        response = (_struct.pack('!BBBBII', 2, 0x81, 0, 0, 3600, 1002) + b'\0' * 12
+                    + _pcp_map(17, 3074, 3074, PCP_GATEWAY_WAN))
+        packets = [(0, _udp_packet(CLIENT, PCP_GATEWAY, 40102, 5351, request)),
+                   (1, _udp_packet(PCP_GATEWAY, CLIENT, 5351, 40102, response))]
+        packets += [(3600 + i, _udp_packet(PCP_GATEWAY, CLIENT, 5351, 40102, response)) for i in range(3)]
+        with tempfile.TemporaryDirectory() as d:
+            pcap = os.path.join(d, 'unsolicited.pcap')
+            _write_timed_pcap(pcap, packets)
+            pcp = [r['pcp'] for r in shark_analyzer.run_tshark(pcap) if r['event_type'] == 'pcp']
+        asked = [b for b in pcp if 'request_bytes' in b]
+        self.assertEqual(len(asked), 1)
+        self.assertEqual((asked[0]['responses'], asked[0]['amplification']), (1, 1.0))
+        self.assertEqual(len([b for b in pcp if 'request_bytes' not in b]), 3)
+
+
+class TestPortControlMessages(unittest.TestCase):
+    """shark_protocols._port_control_parse on its own: NAT-PMP and PCP
+    messages as scanners and routers send them, and what is neither."""
+
+    def parse(self, hexbytes):
+        from shark_protocols import _port_control_parse
+        return _port_control_parse(bytes.fromhex(hexbytes))
+
+    def test_natpmp_external_address_requests_padded_by_scanners(self):
+        for request in ('0000', '00000a', '00000000'):
+            self.assertEqual(self.parse(request), (False, {'version': 'NAT-PMP', 'opcode': 'external address'}), request)
+        self.assertIsNone(self.parse('000000000001000000000000095f7365'), 'a DNS-SD query sent to the port')
+
+    def test_a_natpmp_mapping_request_and_a_delete(self):
+        self.assertEqual(self.parse('000200000fa0941500000258')[1],
+                         {'version': 'NAT-PMP', 'opcode': 'map TCP', 'mapped_protocol': 'TCP', 'internal_port': 4000,
+                          'requested_external_port': 37909, 'requested_lifetime': 600})
+        delete = self.parse('0001' + '0000' + '1f90' + '0000' + '00000000')[1]     # map UDP 8080, lifetime 0
+        self.assertEqual((delete['opcode'], delete['internal_port'], delete['delete']), ('map UDP', 8080, True))
+
+    def test_a_pcp_map_and_peer(self):
+        mapping = ('0201000000000e10' + '00000000000000000000ffff0a01000a' + 'dd4d2977279f09812be8b64e'
+                   + '11000000' + '0c020000' + '00000000000000000000ffff00000000')
+        self.assertEqual(self.parse(mapping)[1],
+                         {'version': 'PCP', 'opcode': 'MAP', 'requested_lifetime': 3600, 'client_ip': '10.1.0.10',
+                          'mapped_protocol': 'UDP', 'internal_port': 3074})
+        peer = mapping[:2] + '02' + mapping[4:] + '0035' + '0000' + '00000000000000000000ffffc6336401'
+        self.assertEqual(self.parse(peer)[1]['remote_peer'], '198.51.100.1:53')
+
+    def test_what_is_neither(self):
+        for junk in ('', '00', '0001', '000168656c6c6f2e747874006e6574617363696900', '0201000000000e10',
+                     '01' * 24, '02' * 25):
+            self.assertIsNone(self.parse(junk), junk)
+
+    def test_internal_addresses(self):
+        from shark_protocols import _internal_address
+        for address in ('10.1.0.10', '192.168.1.5', '172.20.0.1', '100.64.0.9', 'fe80::1', 'fd00::5'):
+            self.assertTrue(_internal_address(address), address)
+        for address in ('198.51.100.89', '8.8.8.8', '::ffff:8.8.8.8'):
+            self.assertFalse(_internal_address(address), address)
+        # A LAN's IPv6 clients have global addresses: nothing to judge one by
+        self.assertTrue(_internal_address('2a02:1234::5'))
+
+    def test_an_opcode_natpmp_lacks(self):
+        """A scanner's NAT-PMP opcode 3: the router answers with the
+        header and result 5 - both are NAT-PMP, not 'invalid'."""
+        self.assertEqual(self.parse('0003'), (False, {'version': 'NAT-PMP', 'opcode': 'opcode 3'}))
+        self.assertEqual(self.parse('0083' + '0005' + '0000000a'),
+                         (True, {'version': 'NAT-PMP', 'opcode': 'opcode 3', 'result': 'unsupported opcode',
+                                 'epoch': 10}))
+        self.assertIsNone(self.parse('0083' + '0005'), 'too short for its result and epoch')
+
+    def test_an_ipv4_filter_prefix(self):
+        """RFC 6887 13.3: an IPv4-mapped address's prefix length counts its
+        96 mapping bits - 192.0.2.0/24 is sent as /120."""
+        mapping = ('0201000000000e10' + '00000000000000000000ffff0a01000a' + 'dd4d2977279f09812be8b64e'
+                   + '06000000' + '00160000' + '00000000000000000000ffff00000000')
+        option = '03000014' + '0078' + '0000' + '00000000000000000000ffffc0000200'
+        self.assertEqual(self.parse(mapping + option)[1]['filters'], ['192.0.2.0/24 port 0'])
+
+    def test_an_unknown_pcp_opcodes_data_is_not_read_as_options(self):
+        request = '0205000000000e10' + '00000000000000000000ffff0a01000a' + '01000000'
+        self.assertEqual(self.parse(request)[1],
+                         {'version': 'PCP', 'opcode': 'opcode 5', 'requested_lifetime': 3600, 'client_ip': '10.1.0.10'})
+
+
+@unittest.skipUnless(HAS_TSHARK, 'tshark not installed')
+class TestPortControl(unittest.TestCase):
+    """tests/protocol_fixtures.write_pcp_pcap: one record per NAT-PMP or PCP
+    request and its answer, and per router announcement - with what
+    Suricata 8.0.8 logged for the capture (tests/data/pcp_fixture.eve.json):
+    flows it gives no protocol."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.protocol_fixtures import write_pcp_pcap
+        cls.tmpdir = tempfile.mkdtemp()
+        cls.pcap = os.path.join(cls.tmpdir, 'pcp.pcap')
+        write_pcp_pcap(cls.pcap)
+        cls.records = shark_analyzer.run_tshark(cls.pcap)
+        cls.pcp = [r for r in cls.records if r['event_type'] == 'pcp']
+        cls.by_port = {r['src_port']: r['pcp'] for r in cls.pcp if r['src_port'] != 5351}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
+
+    def test_a_lan_client_asks_for_the_address_and_mappings(self):
+        from tests.protocol_fixtures import PCP_GATEWAY_WAN
+        address, natpmp, pcp, delete = (self.by_port[p] for p in (40100, 40101, 40102, 40103))
+        self.assertEqual({k: address[k] for k in ('version', 'opcode', 'result', 'external_address', 'answered')},
+                         {'version': 'NAT-PMP', 'opcode': 'external address', 'result': 'success',
+                          'external_address': PCP_GATEWAY_WAN, 'answered': True})
+        self.assertNotIn('external_client', address)
+        self.assertEqual({k: natpmp[k] for k in ('mapped_protocol', 'internal_port', 'external_port', 'lifetime',
+                                                  'transmissions', 'mapped')},
+                         {'mapped_protocol': 'TCP', 'internal_port': 51413, 'external_port': 51413, 'lifetime': 7200,
+                          'transmissions': 2, 'mapped': True}, 'the retry is one request')
+        self.assertEqual({k: pcp[k] for k in ('version', 'opcode', 'mapped_protocol', 'internal_port', 'external_port',
+                                               'external_address', 'client_ip', 'mapped')},
+                         {'version': 'PCP', 'opcode': 'MAP', 'mapped_protocol': 'UDP', 'internal_port': 3074,
+                          'external_port': 3074, 'external_address': PCP_GATEWAY_WAN, 'client_ip': '10.1.0.10',
+                          'mapped': True})
+        self.assertEqual((delete['delete'], delete['result'], 'mapped' in delete), (True, 'success', False))
+
+    def test_the_gateways_announcement(self):
+        from tests.protocol_fixtures import PCP_GATEWAY_WAN
+        announcement = next(r['pcp'] for r in self.pcp if r['dest_ip'] == '224.0.0.1')
+        self.assertEqual({k: announcement[k] for k in ('opcode', 'external_address', 'announcement')},
+                         {'opcode': 'external address', 'external_address': PCP_GATEWAY_WAN, 'announcement': True})
+        self.assertNotIn('answered', announcement)
+
+    def test_a_scanner_finds_the_gateway_exposed(self):
+        address, mapping = self.by_port[40200], self.by_port[40201]
+        self.assertEqual((address['external_client'], address['request_bytes'], address['answered'],
+                          address['amplification']), (True, 4, True, 3.0))
+        self.assertEqual({k: mapping[k] for k in ('external_client', 'internal_port', 'external_port', 'mapped')},
+                         {'external_client': True, 'internal_port': 3389, 'external_port': 3389, 'mapped': True})
+
+    def test_other_routers_answers_and_silence(self):
+        announce, tftp, quiet, third_party = (self.by_port[p] for p in (40202, 40203, 40204, 40205))
+        self.assertEqual({k: announce[k] for k in ('version', 'opcode', 'response_version', 'result')},
+                         {'version': 'PCP', 'opcode': 'ANNOUNCE', 'response_version': 'NAT-PMP',
+                          'result': 'unsupported version'})
+        self.assertEqual((tftp['version'], tftp['payload'], tftp['answered']), ('invalid', '..hello.txt.netascii.', False))
+        self.assertEqual((quiet['opcode'], quiet['answered']), ('external address', False))
+        self.assertEqual((third_party['third_party'], third_party['options'], third_party['requested_external_port']),
+                         ('10.1.0.10', ['THIRD_PARTY'], 22))
+
+    def test_the_merge_adds_the_records(self):
+        from scripts.compare_shark_suricata import compare
+        report = compare(_load_eve('pcp_fixture.eve.json'), self.records)['flow']
+        self.assertEqual((report['matched'], report['differences']), (11, []))
+        d = os.path.join(self.tmpdir, 'analysis')
+        os.makedirs(d)
+        shutil.copy(self.pcap, d)
+        events_db = os.path.join(d, 'events.db')
+        db.create_sqlite_db(events_db, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data',
+                                                    'pcp_fixture.eve.json'))
+        self.assertTrue(shark_analyzer.build(d, os.path.join(d, 'pcp.pcap')))
+        shark_analyzer.merge(d)
+        counts = db.get_event_types_sqlite(events_db)
+        self.assertEqual(counts.get('pcp'), 11)
+        self.assertNotIn('conn_portcontrol', counts, 'records, not a connection card')
+
+
+@unittest.skipUnless(HAS_TSHARK, 'tshark not installed')
 class TestTNS(unittest.TestCase):
     """tests/protocol_fixtures.write_tns_pcap: one record per Oracle TNS
     connection and per distinct statement - with what Suricata 8.0.8
@@ -3578,19 +3857,20 @@ class TestAnswered(unittest.TestCase):
         self.assertEqual(flows['10.9.0.2']['flow']['pkts_toclient'], 1, 'the ICMP error still counts as a packet back')
 
     def test_the_merge_gives_the_protocols_nobody_answered_one_card(self):
-        """Echo was answered once, so it keeps its card; chargen's probes
+        """Quake was answered once, so it keeps its card; discard's probes
         got only an ICMP error, so they're filed under Probed Only - with
-        their own app_proto."""
+        their own app_proto. (Neither has records: a protocol that does -
+        echo, chargen - is never a card.)"""
         from tests.pcap_fixtures import write_pcap
         from tests.protocol_fixtures import _icmp_unreachable, _udp_packet
-        echo = b'hello'
-        chargen = b'x'
-        probe = _udp_packet('10.9.0.1', '10.9.0.2', 40005, 19, chargen)
-        packets = [_udp_packet('10.9.0.1', '10.9.0.3', 40002, 7, echo),
-                   _udp_packet('10.9.0.3', '10.9.0.1', 7, 40002, echo),
-                   _udp_packet('10.9.0.1', '10.9.0.4', 40003, 7, echo),
+        quake = b'hello'
+        discard = b'x'
+        probe = _udp_packet('10.9.0.1', '10.9.0.2', 40005, 9, discard)
+        packets = [_udp_packet('10.9.0.1', '10.9.0.3', 40002, 26000, quake),
+                   _udp_packet('10.9.0.3', '10.9.0.1', 26000, 40002, quake),
+                   _udp_packet('10.9.0.1', '10.9.0.4', 40003, 26000, quake),
                    probe, _icmp_unreachable('10.9.0.2', '10.9.0.1', probe),
-                   _udp_packet('10.9.0.1', '10.9.0.5', 40006, 19, chargen)]
+                   _udp_packet('10.9.0.1', '10.9.0.5', 40006, 9, discard)]
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         pcap = os.path.join(d, 'probes.pcap')
@@ -3600,14 +3880,14 @@ class TestAnswered(unittest.TestCase):
         events_db = os.path.join(d, 'events.db')
         db.create_sqlite_db(events_db, eve)
         self.assertTrue(shark_analyzer.build(d, pcap))
-        self.assertEqual(shark_analyzer.probe_only_protocols(shark_analyzer.shark_db_path(d)), {'chargen'})
+        self.assertEqual(shark_analyzer.probe_only_protocols(shark_analyzer.shark_db_path(d)), {'discard'})
         shark_analyzer.merge(d)
         counts = db.get_event_types_sqlite(events_db)
-        self.assertEqual((counts.get('conn_echo'), counts.get(db.PROBED_CONNECTION_TYPE)), (2, 2))
-        self.assertNotIn('conn_chargen', counts)
+        self.assertEqual((counts.get('conn_quake'), counts.get(db.PROBED_CONNECTION_TYPE)), (2, 2))
+        self.assertNotIn('conn_discard', counts)
         probed = db.query_events_sqlite(events_db, db.PROBED_CONNECTION_TYPE)
         self.assertEqual(sorted((e['app_proto'], e['shark']['answered']) for e in probed),
-                         [('chargen', 'ICMP error only'), ('chargen', 'no')])
+                         [('discard', 'ICMP error only'), ('discard', 'no')])
 
 
 class TestFlowOrientation(unittest.TestCase):
@@ -4286,12 +4566,12 @@ class TestMergeRows(unittest.TestCase):
 
     def test_nothing_on_a_flow_suricata_gave_a_protocol(self):
         """The 4SICS case: a scanner's HTTP request to a port tshark names
-        by its number (rsh's there; chargen's here, which has no records) is
+        by its number (rsh's there; discard's here, which has no records) is
         HTTP to Suricata - Suricata's word stands."""
-        self.assertEqual(self._kept([_row('flow', cid='1:http', app='chargen'), _row('nbns', cid='1:http'),
-                                     _row('flow', cid='1:http', app='chargen', when='2026-01-01T01:00:00.000000+0000'),
-                                     _row('flow', cid='1:other', app='chargen')]),
-                         [('conn_chargen', 'chargen'), ('conn_chargen', 'chargen')],
+        self.assertEqual(self._kept([_row('flow', cid='1:http', app='discard'), _row('nbns', cid='1:http'),
+                                     _row('flow', cid='1:http', app='discard', when='2026-01-01T01:00:00.000000+0000'),
+                                     _row('flow', cid='1:other', app='discard')]),
+                         [('conn_discard', 'discard'), ('conn_discard', 'discard')],
                          'the same Community ID an hour later is another connection; another ID is too')
 
 

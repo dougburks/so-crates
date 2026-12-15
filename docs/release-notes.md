@@ -1,5 +1,72 @@
 # Release Notes
 
+## 5.5.0
+
+### Protocols from tshark
+
+- **Small services** - echo, daytime, chargen and time, over TCP and
+  UDP: a record for each flow with what was sent, what came back (a
+  daytime or time server's clock), the bytes each way and, over UDP, the
+  amplification. Internet scanners probe all four for reflectors. These
+  were connection cards before
+- **NAT-PMP and PCP** - a record for each request to a router and its
+  answer: its public address, the port mapping asked for and the one
+  granted, the result, and whether the client was outside the LAN. A
+  router announcing its address is recorded too, and so is junk sent to
+  the port. These were connection cards before
+- **Findings** - a NAT-PMP or PCP port mapping granted to a client
+  outside the LAN is high; a small service answering over UDP (a
+  reflector), and NAT-PMP or PCP answering a client outside the LAN, are
+  medium; a port mapping opened for a LAN host, and a small service
+  answering over TCP, are low
+
+### Updates
+
+- **CyberChef** is updated to v11.7.0 - newer versions of the libraries
+  it runs on, many of them for known vulnerabilities
+- **Zircolite** is updated from v3.7.1 to v4.11.0, and finds more in
+  logs: on 278 attack-sample Windows logs, Sigma Alerts rose from 900 to
+  1,542 - none lost, and the same events imported. It no longer misses
+  detections behind negated Sigma filters, matches empty values as
+  written, and fixes security issues reachable from a log's content.
+  Some of a log's field names change: an EVTX event's own `ProcessID` and
+  `ThreadID` are now `Execution_ProcessID` and `Execution_ThreadID`
+  (Sysmon's `ProcessId` keeps its own), and auditd's IDs are lowercase,
+  with their names in fields such as `UIDEnriched`. Its analysis of a
+  ruleset is kept in the data directory (`zircolite-cache/`), so each
+  log after the first starts about two seconds sooner. Zircolite takes
+  about 45 MB more of the container image. The image build checks it
+  gets the exact Zircolite commit that was tested, and that every native
+  library in its environment loads
+- **D3** is updated to v7.9.2 - updates to the libraries it's built
+  from. The Sankey Diagram may stack a column's nodes in a different
+  order than before; the flows and counts are the same
+
+### Fixes
+
+- A record's **Amplification** in its detail panel (memcached,
+  WS-Discovery, Small Services) can be pivoted on: Include and Only
+  matched nothing, since the pivot carried the value as shown (`3.5×`)
+  instead of the number
+- Uploading a log, email or binary again while its first analysis was
+  still running started a second one in the same folder, and every log
+  event and Sigma Alert was stored twice. The second upload now follows
+  the first
+- Reanalyzing a log, email or binary no longer puts back the uploaded
+  file's name over one you renamed it to
+- **Download stream** for a flow with no packets the carve can find
+  answers that it found none, rather than an empty pcap
+- A file analyzed on its own keeps its hashes and metadata (MD5, SHA1,
+  SHA256, type, entropy, strings, EXIF) when YARA or its rules are
+  missing, or the scan fails - only the matches need YARA
+- Updating the Suricata rules replaces each file whole, so an analysis
+  starting during the update can't read a half-written `suricata.yaml`
+  or rules file
+- An analysis whose import takes more than ten minutes (a big capture's
+  events, a big log) is no longer taken for one a stopped server left
+  behind: it was shown as finished, with only the events imported so
+  far, and could be reanalyzed or deleted while it was still writing
+
 ## 5.4.0
 
 ### Protocols from tshark

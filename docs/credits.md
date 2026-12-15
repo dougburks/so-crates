@@ -5,7 +5,7 @@ SO-CRATES is built on many excellent open-source projects and freely available r
 | Project | License | Purpose |
 |---------|---------|---------|
 | [Suricata](https://suricata.io/) | GPL-2.0-only | Network traffic analysis and IDS |
-| [Zircolite](https://github.com/wagga40/Zircolite) | LGPL-3.0-only | Sigma rule detection for log files |
+| [Zircolite](https://github.com/wagga40/Zircolite) | LGPL-3.0-or-later | Sigma rule detection for log files |
 | [YARA](https://virustotal.github.io/yara/) | BSD-3-Clause | Malware pattern matching |
 | [SigmaHQ Rules](https://github.com/SigmaHQ/sigma) | Detection Rule License (DRL) 1.1 | Detection logic for log analysis |
 | [YARA Forge](https://github.com/YARAHQ/yara-forge) | Various | Curated YARA rules |
@@ -25,7 +25,7 @@ SO-CRATES is built on many excellent open-source projects and freely available r
 | [NMAP Scan Detection](https://github.com/aleksibovellan/opnsense-suricata-nmaps) | MIT | Suricata network rules (optional) |
 | [Antiphishing](https://github.com/julioliraup/Antiphishing) | GPL-3.0-only | Suricata network rules (optional) |
 | [The Hunter's Ledger](https://the-hunters-ledger.com/) | CC-BY-4.0 | Suricata network rules (optional) |
-| [ThreatDefence Agentic Attack Detections](https://github.com/ThreatDefence/agentic-attack-detections) | MIT | Suricata network rules (optional) |
+| [ThreatDefence Agentic Attacks](https://github.com/ThreatDefence/agentic-attack-detections) | MIT | Suricata network rules (optional) |
 | [D3](https://d3js.org/) | ISC | Sankey diagram and Traffic Map rendering |
 | [d3-sankey](https://github.com/d3/d3-sankey) | BSD-3-Clause | Sankey diagram layout |
 | [DB-IP IP to Country Lite](https://db-ip.com/db/download/ip-to-country-lite) | CC-BY-4.0 | IP address to country for the Traffic Map ([IP Geolocation by DB-IP](https://db-ip.com)) |

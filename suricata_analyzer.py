@@ -246,7 +246,7 @@ def _enable_eve_log_protocol_types(config_content, protocols=('modbus', 'dnp3', 
     named eve-log.ntp`/`eve-log.enip` at startup, zero events regardless of
     config. Checked against Suricata's own source: rust/src/ntp/ had no
     log.rs and rust/src/enip/ didn't exist yet at the `suricata-7.0.10` tag.
-    Now that this app runs on Suricata 8.0.6 (enip logging landed in 8.0.0,
+    Now that this app runs on Suricata 8 (enip logging landed in 8.0.0,
     ntp logging in 8.0.5 - confirmed against those release tags), both
     loggers exist and 'enip'/'ntp' are back in the default tuple for real.
     If this ever runs against an older Suricata again, re-check for the
@@ -599,7 +599,7 @@ def _sync_active_sources(suricata_dir, enabled, on_progress):
                 if os.path.exists(active_path):
                     os.remove(active_path)
             elif not os.path.exists(active_path) and os.path.isfile(library_path):
-                shutil.copy2(library_path, active_path)
+                _copy_atomically(library_path, active_path)
         except OSError as e:
             on_progress(f'Warning: could not update {name}: {e}')
 
@@ -612,7 +612,7 @@ def _activate_from_library(library_path, active_path, name, on_progress, verb='a
     ('could not activate X' vs 'could not activate refreshed X') to match
     what each caller already said before this was factored out."""
     try:
-        shutil.copy2(library_path, active_path)
+        _copy_atomically(library_path, active_path)
         return True
     except OSError as e:
         on_progress(f'Warning: could not {verb} {name}: {e}')
@@ -743,7 +743,7 @@ def _seed_active_from_library(baked_in_library_dir, data_dir, source_names, on_p
                 # does below) - see gunzip_atomically.
                 gunzip_atomically(src, dest)
             else:
-                shutil.copy2(src, dest)
+                _copy_atomically(src, dest)
     except OSError as e:
         on_progress(f'Warning: could not copy baked-in rules library: {e}')
         return
@@ -754,7 +754,7 @@ def _seed_active_from_library(baked_in_library_dir, data_dir, source_names, on_p
         library_path = os.path.join(library_dir, filename)
         if os.path.isfile(library_path):
             try:
-                shutil.copy2(library_path, os.path.join(active_dir, filename))
+                _copy_atomically(library_path, os.path.join(active_dir, filename))
                 activated.append(name)
             except OSError as e:
                 on_progress(f'Warning: could not activate baked-in {name}: {e}')
@@ -906,11 +906,45 @@ def check_rules_with_suricata(text, data_dir):
         return _suricata_rule_problems(result.stdout + '\n' + result.stderr, rules_path)
 
 
+def _temp_beside(path):
+    """A new temp file in path's directory (so os.replace onto path is
+    atomic), named so no rules glob or Suricata's rule-files list matches it."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or '.', prefix='.' + os.path.basename(path) + '.',
+                               suffix='.tmp')
+    os.close(fd)
+    return tmp
+
+
 def _write_atomically(path, text):
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        f.write(text)
-    os.replace(tmp, path)
+    """Write a file whole or not at all: an analysis starting while a
+    rules update rewrites suricata.yaml or a rules file must read the old
+    one or the new one, never a half-written one."""
+    tmp = _temp_beside(path)
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        _remove_quietly(tmp)
+        raise
+
+
+def _copy_atomically(src, dst):
+    """shutil.copy2, but whole or not at all - see _write_atomically."""
+    tmp = _temp_beside(dst)
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        _remove_quietly(tmp)
+        raise
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def save_custom_rules(text, data_dir):
@@ -951,7 +985,7 @@ def _set_custom_rules_enabled(data_dir, enabled, on_progress):
         try:
             if enabled:
                 if os.path.isfile(saved):
-                    shutil.copy2(saved, active)
+                    _copy_atomically(saved, active)
                 else:
                     on_progress('Warning: no custom rules are saved yet - add some first')
             elif os.path.exists(active):
@@ -1017,7 +1051,7 @@ def setup_suricata_config(data_dir=None, enable_arp=False, on_progress=print, ne
                 dst = os.path.join(suricata_dir, item)
                 if os.path.isfile(src):
                     try:
-                        shutil.copy2(src, dst)
+                        _copy_atomically(src, dst)
                     except OSError as e:
                         on_progress(f'Warning: could not copy {src} to {dst}: {e}')
                 elif os.path.isdir(src):
@@ -1081,8 +1115,7 @@ def setup_suricata_config(data_dir=None, enable_arp=False, on_progress=print, ne
             config_content,
             count=1,
         )
-        with open(suricata_config, 'w') as f:
-            f.write(config_content)
+        _write_atomically(suricata_config, config_content)
 
     if show_protocol_decode_alerts is not None:
         state_path = os.path.join(suricata_dir, 'show_protocol_decode_alerts.json')
@@ -1103,9 +1136,7 @@ def setup_suricata_config(data_dir=None, enable_arp=False, on_progress=print, ne
     # this same path. Written empty (disabling nothing) when show_decode is
     # True, so a user who wants these events can opt back in via the Rules
     # modal instead of them being permanently, silently off.
-    with open(disable_conf, 'w') as f:
-        if not show_decode:
-            f.write('re:classtype:protocol-command-decode\n')
+    _write_atomically(disable_conf, '' if show_decode else 're:classtype:protocol-command-decode\n')
 
     # Reconciliation is mostly local filesystem work (see its own
     # docstring) - it runs regardless of network reachability, not gated
@@ -1317,18 +1348,71 @@ def find_extracted_file(dir_path, sha256):
     return path
 
 
+# Analyses whose .phase this server keeps fresh: dir -> when its phase was
+# first set. A .phase is only written when a phase starts, and the
+# importing and logs phases have no time limit - a big eve.json or log
+# could take longer than config.STALE_THRESHOLD_SECONDS, and a status poll
+# then took it for one left by a server that died: reported ready with a
+# half-built events.db (and its counts cached), and allowed reanalyze and
+# delete while the import was still writing. A server that dies stops
+# beating, so a dead run's .phase still goes stale as before.
+_phase_heartbeats = {}
+_phase_heartbeats_lock = threading.Lock()
+_phase_heartbeat_thread = None
+
+
+def _beat(now=None):
+    """Touch every running analysis's .phase - see _phase_heartbeats."""
+    now = time.time() if now is None else now
+    with _phase_heartbeats_lock:
+        running = list(_phase_heartbeats.items())
+    for dir_path, started in running:
+        if now - started > config.PHASE_HEARTBEAT_MAX_SECONDS:
+            # A phase the code failed to clear: let it go stale
+            _forget_phase(dir_path)
+            continue
+        try:
+            os.utime(os.path.join(dir_path, '.phase'))
+        except FileNotFoundError:
+            _forget_phase(dir_path)     # cleared, or its analysis deleted
+        except OSError:
+            pass
+
+
+def _heartbeat_loop():
+    while True:
+        time.sleep(config.PHASE_HEARTBEAT_SECONDS)
+        try:
+            _beat()
+        except Exception as e:      # noqa: BLE001 - the loop must survive
+            print(f'Warning: analysis heartbeat failed: {e}')
+
+
+def _forget_phase(dir_path):
+    with _phase_heartbeats_lock:
+        _phase_heartbeats.pop(os.path.abspath(dir_path), None)
+
+
 def _set_phase(dir_path, phase):
-    """Write the current analysis phase to the .phase file."""
+    """Write the current analysis phase to the .phase file, and keep it
+    fresh until it's cleared (_beat)."""
+    global _phase_heartbeat_thread
     phase_file = os.path.join(dir_path, '.phase')
     try:
         with open(phase_file, 'w') as f:
             f.write(phase)
     except OSError:
-        pass
+        return
+    with _phase_heartbeats_lock:
+        _phase_heartbeats.setdefault(os.path.abspath(dir_path), time.time())
+        if _phase_heartbeat_thread is None:
+            _phase_heartbeat_thread = threading.Thread(target=_heartbeat_loop, name='phase-heartbeat', daemon=True)
+            _phase_heartbeat_thread.start()
 
 
 def _clear_phase(dir_path):
     """Remove the .phase file to indicate analysis is complete."""
+    _forget_phase(dir_path)
     phase_file = os.path.join(dir_path, '.phase')
     try:
         if os.path.exists(phase_file):

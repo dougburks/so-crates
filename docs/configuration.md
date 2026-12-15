@@ -20,11 +20,12 @@ All analyzed files are stored in `DATA_DIR` - `~/socrates-data/` by default (`/d
     cache/                 # Suricata's compiled-rule cache (cache/sgh/), so later runs load rules faster
   zircolite/               # Optional: only a fallback zircolite.py copy for manual installs (always
                            # ~/socrates-data/zircolite/, whatever DATA_DIR is); the app looks
-                           # for `zircolite`/`zircolite.py` on PATH first (installed via pip, or baked into
-                           # the Docker image at build time) - never auto-cloned at runtime
+                           # for `zircolite`/`zircolite.py` on PATH first (installed from its repository,
+                           # or baked into the Docker image at build time) - never auto-cloned at runtime
   sigma-rules/
     windows.json           # Pre-compiled Sigma rules for Windows logs
     linux.json             # Pre-compiled Sigma rules for Linux logs
+  zircolite-cache/         # Zircolite's analysis of each ruleset, kept so later log analyses start sooner
   yara-rules/              # Downloaded/baked-in YARA rules
   upload-tmp/              # Streaming-upload scratch space; swept on startup
   shark_settings.json      # Persisted Settings switch for whether tshark runs (absent means on)

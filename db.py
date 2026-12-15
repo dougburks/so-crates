@@ -454,7 +454,7 @@ def create_file_analysis_db(db_path, file_path, yara_matches, file_md5, file_sha
             )
             if result.returncode == 0:
                 magic_desc = result.stdout.strip()
-        except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired) as e:
+        except (OSError, subprocess.TimeoutExpired) as e:
             print(f'Warning: could not run file command: {e}')
 
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -1994,6 +1994,24 @@ AGGREGATION_JSON_PATHS = {
         'Req Bytes': ['$.wsd.request_bytes'],
         'Amplification': ['$.wsd.amplification'],
     },
+    'small_service': {
+        'Service': ['$.small_service.service'],
+        'Sent': ['$.small_service.sent'],
+        'Answer': ['$.small_service.answer'],
+        'Answered': ['$.small_service.answered'],
+        'Req Bytes': ['$.small_service.request_bytes'],
+        'Resp Bytes': ['$.small_service.response_bytes'],
+        'Amplification': ['$.small_service.amplification'],
+    },
+    'pcp': {
+        'Version': ['$.pcp.version'],
+        'Opcode': ['$.pcp.opcode'],
+        'Internal Port': ['$.pcp.internal_port'],
+        'External Port': ['$.pcp.external_port'],
+        'External Address': ['$.pcp.external_address'],
+        'Result': ['$.pcp.result'],
+        'Answered': ['$.pcp.answered'],
+    },
     'knxip': {
         'Services': ['$.knxip.services'],
         'Device Name': ['$.knxip.device.name'],
@@ -2077,6 +2095,8 @@ AGGREGATION_VALUE_TRANSFORMS = {
     ('redis', 'Answered'): lambda expr: f"CASE {expr} WHEN 1 THEN 'yes' WHEN 0 THEN 'no' END",
     ('zabbix', 'Answered'): lambda expr: f"CASE {expr} WHEN 1 THEN 'yes' WHEN 0 THEN 'no' END",
     ('wsd', 'Answered'): lambda expr: f"CASE {expr} WHEN 1 THEN 'yes' WHEN 0 THEN 'no' END",
+    ('small_service', 'Answered'): lambda expr: f"CASE {expr} WHEN 1 THEN 'yes' WHEN 0 THEN 'no' END",
+    ('pcp', 'Answered'): lambda expr: f"CASE {expr} WHEN 1 THEN 'yes' WHEN 0 THEN 'no' END",
     ('knxip', 'Answered'): lambda expr: f"CASE {expr} WHEN 1 THEN 'yes' WHEN 0 THEN 'no' END",
     ('tacacs', 'Encrypted'): lambda expr: f"CASE {expr} WHEN 1 THEN 'yes' WHEN 0 THEN 'no' END",
     ('raknet', 'Answered'): lambda expr: f"CASE {expr} WHEN 1 THEN 'yes' WHEN 0 THEN 'no' END",

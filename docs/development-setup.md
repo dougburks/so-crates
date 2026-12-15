@@ -13,10 +13,16 @@ You'll need these prerequisites:
 - **Python 3.11 or newer** (stdlib only - no pip packages required)
 - **Suricata** - for PCAP analysis and rule-based alerting
 - **suricata-update** - for downloading/updating Suricata rules (internet access required; the app will warn and continue without rules if offline)
-- **tcpdump** - for stream carving (`/api/download-stream`) and hexdump extraction (`/api/hexdump-stream`)
-- **tshark** - for ASCII transcript extraction (`/api/ascii-stream`) and exact stream payloads (`/api/raw-stream`, which also carves the flow with tcpdump first), and for adding the protocols Suricata doesn't parse (using Wireshark's editcap and capinfos too, when present)
+- **tcpdump** - for stream carving (`/api/download-stream`, and the flow carved out before an ASCII transcript or exact payload) and hexdump extraction (`/api/hexdump-stream`)
+- **tshark** - for ASCII transcript extraction (`/api/ascii-stream`) and exact stream payloads (`/api/raw-stream`), and for adding the protocols Suricata doesn't parse (using Wireshark's editcap and capinfos too, when present)
 - **yara** (optional) - if installed, SO-CRATES scans extracted/uploaded files with YARA rules (baked-in in Docker; otherwise downloaded on demand via the Rules modal). If missing, YARA scanning and File Alerts are skipped (files are still extracted).
-- **Zircolite** (optional) - for Sigma rule detection on log files. SO-CRATES auto-detects if Zircolite is installed and skips log analysis if absent. The Dockerfile bakes in Zircolite v3.7.1.
+- **Zircolite** (optional) - for Sigma rule detection on log files. Without it, a log upload's analysis ends with an error saying Zircolite isn't installed (no log events or Sigma Alerts). The Dockerfile bakes in Zircolite v4.11.0, which needs Python 3.12 or newer and installs from [its repository](https://github.com/wagga40/Zircolite) with PDM or uv - it isn't on PyPI. To match it locally, check it out in `~/socrates-data/zircolite` (that path whatever `DATA_DIR` is) and install it there; SO-CRATES runs it with the `.venv` that creates:
+
+    ```bash
+    git clone --depth 1 --branch v4.11.0 https://github.com/wagga40/Zircolite.git ~/socrates-data/zircolite
+    cd ~/socrates-data/zircolite && pipx run pdm install --prod
+    ```
+
 - **exiftool** (optional) - for extracting EXIF/media metadata from binary files. If missing, EXIF extraction is silently skipped (the rest of the file analysis still runs).
 - **file** (optional) - for MIME/file-type detection on non-PCAP uploads. If missing, this detection is silently skipped (the rest of the file analysis still runs).
 
@@ -42,7 +48,7 @@ Then open http://localhost:8000/socrates.html in your browser.
 | `DEMO` | unset | Set to any non-empty value to show a shortened startup message pointing at a hosted demo link, instead of the usual `http://<host>:<port>/socrates.html` URL - used for the public demo deployment, not a typical local install. |
 | `PLAYBOOKS_DIR` | `/usr/share/playbooks` | Directory holding the Security Onion Playbooks gzip-compressed indexes (`nids.json.gz`/`sigma.json.gz`). The default path is only populated inside the Docker/Podman image (baked in by the Dockerfile's `resources-builder` stage) - a from-source setup has nothing there by default, so Playbook sections simply don't appear on alerts. Point this at a directory containing your own indexes (in the same format) to enable the feature locally. |
 | `AI_SUMMARIES_DIR` | `/usr/share/ai-summaries` | Directory holding the AI-generated rule summary gzip-compressed indexes (`nids.json.gz`/`sigma.json.gz`/`yara.json.gz`). Same story as `PLAYBOOKS_DIR` above - only populated inside the Docker/Podman image, baked by the same `resources-builder` stage. Point this at a directory containing your own indexes (in the same format) to enable the feature locally. |
-| `GEOIP_DIR` | `/usr/share/geoip` | Directory holding the IP-to-country index (`country.bin.gz`) for the Traffic Map and `country:` search terms. Only populated inside the Docker/Podman image (built from DB-IP's IP to Country Lite by the Dockerfile's `resources-builder` stage) - from source, every public address is unknown (the map places only local network traffic) until you download `dbip-country-lite-YYYY-MM.csv.gz` from [db-ip.com](https://db-ip.com/db/download/ip-to-country-lite), run `mkdir -p geoip && scripts/build_geoip.py <that file> ./geoip/country.bin.gz YYYY-MM` and point this at `./geoip`. |
+| `GEOIP_DIR` | `/usr/share/geoip` | Directory holding the IP-to-country index (`country.bin.gz`) for the Traffic Map and `country:` search terms. Only populated inside the Docker/Podman image (built from DB-IP's IP to Country Lite by the Dockerfile's `resources-builder` stage) - from source, every public address is unknown (the map places only local network traffic) until you download `dbip-country-lite-YYYY-MM.csv.gz` from [db-ip.com](https://db-ip.com/db/download/ip-to-country-lite), run `mkdir -p geoip && python3 scripts/build_geoip.py <that file> ./geoip/country.bin.gz YYYY-MM` and point this at `./geoip`. |
 | `CYBERCHEF_DIR` | `/usr/share/cyberchef` | Directory holding the bundled CyberChef that SO-CRATES serves at `/cyberchef/`. Like `PLAYBOOKS_DIR`, only populated inside the Docker/Podman image (baked in by the Dockerfile's `resources-builder` stage) - from source, the pivot menu's CyberChef lookup gets a 404 until you run `scripts/fetch-cyberchef.sh ./cyberchef` and point this at `./cyberchef`. |
 
 Environment variables override the hardcoded defaults at startup.

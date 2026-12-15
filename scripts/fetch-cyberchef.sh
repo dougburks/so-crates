@@ -13,9 +13,9 @@
 # GitHub's own published digest for that asset.
 set -eu
 
-CYBERCHEF_VERSION=v11.6.0
-CYBERCHEF_ZIP=CyberChef_f464d62c7c943cda9749a765932a7548ba9bfb16.zip
-CYBERCHEF_ZIP_SHA256=6b6518c620d43776c19bf5cea1fd4a505b018bc829f7e88f7f77be38d64598d9
+CYBERCHEF_VERSION=v11.7.0
+CYBERCHEF_ZIP=CyberChef_2380912b8dc8bff57db7bee5826f03ce1ea9cbba.zip
+CYBERCHEF_ZIP_SHA256=8860c4eea8b35e6a1d2ab1ad34a207494787fdce4141f7b60b8b3837fb3a7acd
 CYBERCHEF_LICENSE_SHA256=58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd
 
 DEST=${1:?usage: fetch-cyberchef.sh <destination directory>}

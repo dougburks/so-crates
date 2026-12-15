@@ -55,6 +55,19 @@ def _zircolite_cmd():
     return None
 
 
+def _zircolite_python(zircolite):
+    """The Python to run zircolite (a zircolite.py path) with: the image's
+    venv; else the .venv beside the checkout zircolite.py is in (symlinks
+    followed) - where Zircolite 4's own install, `pdm install` or `uv sync`,
+    puts its dependencies; else python3."""
+    if os.path.isfile(ZIRCOLITE_VENV_PYTHON):
+        return ZIRCOLITE_VENV_PYTHON
+    local = os.path.join(os.path.dirname(os.path.realpath(zircolite)), '.venv', 'bin', 'python3')
+    if os.path.isfile(local):
+        return local
+    return 'python3'
+
+
 def _zircolite_config():
     """Return the first available Zircolite config file path."""
     for path in ZIRCOLITE_CONFIG_PATHS:
@@ -289,11 +302,16 @@ def _detect_log_type(log_path):
     return None
 
 
-def run_zircolite(log_path, rules_file, output_json, output_db=None):
+def run_zircolite(log_path, rules_file, output_json, output_db=None, cache_dir=None):
     """Run Zircolite on a log file and write results to output_json.
 
     If output_db is provided, also writes a unified SQLite database with
     all parsed events (not just matches).
+
+    cache_dir is where Zircolite keeps its analysis of a ruleset's SQL
+    between runs (ZIRCOLITE_CACHE_DIR): without it, Zircolite's default is
+    under $HOME, which the container's user can't write, and every run
+    analyzes the whole ruleset again (about 2 seconds).
 
     Returns (success, db_path) where db_path is output_db if it was created.
     """
@@ -318,7 +336,7 @@ def run_zircolite(log_path, rules_file, output_json, output_db=None):
     # Write Zircolite's own log file to the analysis directory, not the project root
     zircolite_log = os.path.join(os.path.dirname(output_json), 'zircolite.log')
 
-    python_cmd = ZIRCOLITE_VENV_PYTHON if os.path.isfile(ZIRCOLITE_VENV_PYTHON) else 'python3'
+    python_cmd = _zircolite_python(zircolite)
     try:
         cmd = [
             python_cmd, zircolite,
@@ -332,8 +350,11 @@ def run_zircolite(log_path, rules_file, output_json, output_db=None):
             '--no-parallel',
             '--no-event-filter',
         ]
+        env = None
+        if cache_dir:
+            env = dict(os.environ, ZIRCOLITE_CACHE_DIR=cache_dir)
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=config.SIGMA_RUN_TIMEOUT
+            cmd, capture_output=True, text=True, timeout=config.SIGMA_RUN_TIMEOUT, env=env
         )
         if result.returncode != 0:
             # Zircolite may write warnings to stderr; only treat as error
@@ -439,7 +460,7 @@ def parse_zircolite_results(output_json):
     One alert dict is emitted per matched event (not per rule), so that each
     row in the Sigma Alerts table represents an individual detection.
 
-    Zircolite v3 output format (list of detection objects):
+    Zircolite output format, v3 and v4 alike (list of detection objects):
         {
             'title': 'Rule Name',
             'id': 'uuid',
@@ -471,7 +492,7 @@ def parse_zircolite_results(output_json):
         return []
 
     alerts = []
-    # Zircolite v3 output format: list of detection objects
+    # Zircolite v3/v4 output format: list of detection objects
     if isinstance(data, list):
         detections = data
     elif isinstance(data, dict):
@@ -574,7 +595,8 @@ def run_sigma_pipeline(dir_path, log_path, data_dir=None):
 
     output_json = os.path.join(dir_path, 'sigma_matches.json')
     temp_db = os.path.join(dir_path, '.zircolite_events.db')
-    success, _ = run_zircolite(log_path, ruleset, output_json, output_db=temp_db)
+    success, _ = run_zircolite(log_path, ruleset, output_json, output_db=temp_db,
+                               cache_dir=os.path.join(data_dir, config.ZIRCOLITE_CACHE_SUBDIR))
     if success and os.path.exists(temp_db):
         return True, temp_db
     return success, None
@@ -590,7 +612,7 @@ def analyze_log_file(dir_path, log_path, data_dir):
     if not is_zircolite_available():
         init_empty_db(db_file)
         return ('Sigma analysis unavailable — Zircolite is not installed. '
-                f'Install with: pip3 install zircolite=={config.ZIRCOLITE_VERSION}')
+                f'Install Zircolite v{config.ZIRCOLITE_VERSION} from https://github.com/wagga40/Zircolite')
     try:
         success, zircolite_db = run_sigma_pipeline(dir_path, log_path, data_dir=data_dir)
         if success:

@@ -2510,6 +2510,28 @@ bright_magenta = "#D9B9D9"
         finally:
             shutil.rmtree(md5dir, ignore_errors=True)
 
+    def test_row_ids_past_sqlites_range_return_400(self):
+        """REGRESSION: a rowId past SQLite's 64-bit range raised
+        OverflowError inside sqlite3, and the request got no response."""
+        md5 = '6' * 32
+        md5dir, _, _ = self._make_events_db_with_rows(md5)
+        try:
+            for path, data in (('/api/row-note', {'rowId': 2 ** 64, 'note': 'x'}),
+                               ('/api/acknowledge-alert', {'rowId': 2 ** 64, 'acknowledged': True}),
+                               ('/api/acknowledge-alerts-bulk', {'rowIds': [1, 2 ** 64], 'acknowledged': True})):
+                with self.subTest(path=path):
+                    status, _ = self._post(path, {'md5': md5, 'table': 'events', **data})
+                    self.assertEqual(status, 400)
+        finally:
+            shutil.rmtree(md5dir, ignore_errors=True)
+
+    def test_a_body_that_isnt_utf8_returns_400(self):
+        """REGRESSION: json.loads raises UnicodeDecodeError (a ValueError,
+        not a JSONDecodeError) on bytes that aren't UTF-8 - the request got
+        no response."""
+        status, _ = self._post('/api/row-note', b'{"md5": "\xff\xfe"}')
+        self.assertEqual(status, 400)
+
     def test_row_note_non_string_note_returns_400(self):
         md5 = '8' * 32
         md5dir, event_id, _ = self._make_events_db_with_rows(md5)
@@ -3128,10 +3150,11 @@ bright_magenta = "#D9B9D9"
         self.assertEqual(data.get('phase'), 'files', 'Non-PCAP upload must report files phase')
 
     @unittest.mock.patch('socrates.threading.Thread', new=SyncThread)
-    @unittest.mock.patch('yara_analyzer.scan_single_file')
+    @unittest.mock.patch('yara_analyzer.describe_file')
+    @unittest.mock.patch('yara_analyzer.match_single_file')
     @unittest.mock.patch('yara_analyzer.check_yara_executable')
     @unittest.mock.patch('yara_analyzer.setup_yara_rules')
-    def test_upload_non_pcap_creates_file_analysis_db(self, mock_setup, mock_check, mock_scan):
+    def test_upload_non_pcap_creates_file_analysis_db(self, mock_setup, mock_check, mock_scan, mock_describe):
         """Uploading a non-PCAP file creates events.db with fileinfo + filealerts.
 
         Patches socrates.threading.Thread with SyncThread so the analysis
@@ -3149,7 +3172,8 @@ bright_magenta = "#D9B9D9"
             'strings': [],
             'file_id': '',
         }]
-        mock_scan.return_value = (matches, 'a' * 64, 'b' * 32, 'c' * 40, {'file_type': 'PE32 executable', 'entropy': 7.5})
+        mock_scan.return_value = matches
+        mock_describe.return_value = ('a' * 64, 'b' * 32, 'c' * 40, {'file_type': 'PE32 executable', 'entropy': 7.5})
 
         file_data = b'MZ' + b'\x00' * 62
         status, body = self._post_multipart('/api/upload', 'test.exe', file_data)
@@ -3190,7 +3214,7 @@ bright_magenta = "#D9B9D9"
         mock_check.assert_called_once()
         mock_scan.assert_called_once()
 
-    @unittest.mock.patch('yara_analyzer.scan_single_file')
+    @unittest.mock.patch('yara_analyzer.match_single_file')
     @unittest.mock.patch('yara_analyzer.check_yara_executable')
     @unittest.mock.patch('yara_analyzer.setup_yara_rules')
     def test_upload_zip_with_non_pcap_creates_file_analysis_db(self, mock_setup, mock_check, mock_scan):
@@ -3204,7 +3228,7 @@ bright_magenta = "#D9B9D9"
             'strings': [],
             'file_id': '',
         }]
-        mock_scan.return_value = (matches, 'd' * 64, 'e' * 32, 'f' * 40, {})
+        mock_scan.return_value = matches
 
         # Create ZIP with a non-PCAP file
         zip_buffer = io.BytesIO()
@@ -3694,10 +3718,11 @@ bright_magenta = "#D9B9D9"
 
     @unittest.mock.patch('yara_analyzer.setup_yara_rules', return_value='/dummy/rules.yar')
     @unittest.mock.patch('yara_analyzer.check_yara_executable', return_value=True)
-    @unittest.mock.patch('yara_analyzer.scan_single_file', side_effect=Exception('YARA fail'))
+    @unittest.mock.patch('yara_analyzer.match_single_file', side_effect=Exception('YARA fail'))
     def test_analyze_standalone_file_yara_error_warns(self, mock_scan, mock_yara_exec, mock_rules):
         """Standalone file analysis with YARA failure must warn (not fail the
-        analysis - .error would show "Analysis failed") and create an empty DB."""
+        analysis - .error would show "Analysis failed") and still record the
+        file, hashes and all."""
         file_data = b'MZ' + b'\x00' * 62 + b'YARA_ERROR_TEST'
         status, body = self._post_multipart('/api/upload', 'test.exe', file_data)
         self.assertEqual(status, 200)
@@ -3714,6 +3739,36 @@ bright_magenta = "#D9B9D9"
         with open(warnings_path, 'r') as f:
             self.assertIn('The YARA scan failed', f.read())
         self.assertTrue(os.path.exists(db_path), 'events.db must be created with empty matches when YARA fails')
+        self.assertEqual(self._fileinfo(db_path)['md5'], md5)
+
+    def _fileinfo(self, db_path):
+        import sqlite3
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute("SELECT json_data FROM events WHERE event_type = 'fileinfo'").fetchone()
+        finally:
+            conn.close()
+        return json.loads(row[0])['fileinfo']
+
+    @unittest.mock.patch('yara_analyzer.setup_yara_rules', return_value=None)
+    @unittest.mock.patch('yara_analyzer.check_yara_executable', return_value=False)
+    def test_analyze_standalone_file_without_yara_keeps_hashes(self, mock_yara_exec, mock_rules):
+        """REGRESSION: with no yara or no ruleset, a standalone file's record
+        had blank MD5/SHA1/SHA256 and no metadata - none of which needs YARA."""
+        file_data = b'MZ' + b'\x00' * 62 + b'NO_YARA_HASH_TEST'
+        status, body = self._post_multipart('/api/upload', 'noyara.exe', file_data)
+        self.assertEqual(status, 200)
+        md5 = json.loads(body)['md5']
+        dir_path = os.path.join(server.DATA_DIR, md5)
+        db_path = os.path.join(dir_path, 'events.db')
+        for _ in range(30):
+            time.sleep(0.2)
+            if os.path.exists(db_path) and not os.path.exists(os.path.join(dir_path, '.phase')):
+                break
+        info = self._fileinfo(db_path)
+        self.assertEqual(info['md5'], md5)
+        self.assertEqual(info['sha256'], hashlib.sha256(file_data).hexdigest())
+        self.assertEqual(info['sha1'], hashlib.sha1(file_data).hexdigest())
 
     @unittest.mock.patch('yara_analyzer.setup_yara_rules', return_value='/dummy/rules.yar')
     @unittest.mock.patch('yara_analyzer.check_yara_executable', return_value=False)
@@ -7567,10 +7622,15 @@ class TestDockerfile(unittest.TestCase):
                       'Dockerfile must install python3-venv package')
         self.assertIn('python3 -m venv /usr/local/lib/zircolite-venv', content,
                       'Dockerfile must create a zircolite virtual environment')
-        self.assertIn('/usr/local/lib/zircolite-venv/bin/pip install', content,
+        self.assertIn('VIRTUAL_ENV=/usr/local/lib/zircolite-venv', content,
                       'Dockerfile must install Zircolite deps into the venv')
-        self.assertIn('requirements.txt', content,
-                      'Dockerfile must install Zircolite requirements.txt')
+        self.assertIn('pdm sync --prod', content,
+                      "Dockerfile must install Zircolite's locked dependencies (pdm.lock) with PDM")
+        with open(os.path.join(os.path.dirname(DOCKERFILE), 'scripts', 'check_zircolite_venv.py')) as f:
+            check = f.read()
+        self.assertIn("select_flatten_kernel('cython')", check,
+                      "the build must check Zircolite's native kernel loads, not fall back to Python")
+        self.assertIn('ZIRCOLITE_REQUIRE_NATIVE=1', content)
 
     def test_dockerfile_copies_socrates_files(self):
         """Dockerfile must copy every top-level .py module the app actually
@@ -7756,6 +7816,18 @@ class TestDockerfile(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), config.ZIRCOLITE_VERSION)
 
+    def test_zircolite_tag_checked_against_its_commit(self):
+        """A tag can be moved to other code: the build checks the clone is
+        the commit that was tested, before anything from it runs - and its
+        message names the version it checks."""
+        with open(DOCKERFILE, 'r') as f:
+            content = f.read()
+        m = re.search(r'rev-parse HEAD\)" = ([0-9a-f]{40}) \|\|', content)
+        self.assertIsNotNone(m, 'the Zircolite clone must be checked against a full commit hash')
+        self.assertLess(content.index('--branch v'), m.start())
+        self.assertLess(m.start(), content.index('pdm sync --prod'))
+        self.assertIn(f"Zircolite's v{config.ZIRCOLITE_VERSION} tag no longer names the commit tested", content)
+
     def test_every_app_module_copied_into_image(self):
         """A top-level module missing from the final stage's COPY line only
         fails at import time inside the built image - catch it here."""
@@ -7770,13 +7842,15 @@ class TestDockerfile(unittest.TestCase):
 
     def test_pip_removed_from_zircolite_venv(self):
         """pip is only needed to build the venv - it's uninstalled in the
-        builder stage, after the requirements install, so the final image
-        doesn't carry it."""
+        builder stage, after PDM installs the dependencies, so the final
+        image doesn't carry it; PDM's own venv is in /tmp and removed."""
         with open(DOCKERFILE, 'r') as f:
             content = f.read()
-        install = content.index('/usr/local/lib/zircolite-venv/bin/pip install')
+        install = content.index('pdm sync --prod')
         uninstall = content.index('/usr/local/lib/zircolite-venv/bin/pip uninstall -y pip')
         self.assertLess(install, uninstall)
+        self.assertIn('rm -rf /tmp/pdm ', content)
+        self.assertNotIn('/tmp/pdm', self._dockerfile_final_stage())
 
     def test_cyberchef_baked_from_resources_builder(self):
         """The bundled CyberChef is downloaded by the shared
@@ -7842,7 +7916,7 @@ class TestDockerfile(unittest.TestCase):
         which has no eve-log output module for enip/ntp at all and lacks
         websocket/pop3/mdns/ldap/arp entirely - confirmed on a real trixie
         install. Suricata must come from Debian's own trixie-backports repo
-        (8.0.6 as of writing) instead, mirroring the exact upgrade path
+        (8.0.8 as of 5.5.0) instead, mirroring the exact upgrade path
         validated live rather than pulling in OISF's own third-party repo.
 
         suricata-update must come from trixie-backports too (1.3.8 vs.
@@ -7859,11 +7933,28 @@ class TestDockerfile(unittest.TestCase):
                       'suricata-update must be installed from trixie-backports too (security fix, redmine #8633)')
 
     def test_final_stage_uses_runtime_libs_not_dev_headers(self):
-        """Final stage needs the runtime shared libs for lxml's compiled
-        extension (libxml2/libxslt1.1), not the -dev header packages."""
+        """No -dev header packages in the final stage. And no libxslt1.1:
+        lxml's wheels bundle their own libxml2/libxslt, and nothing else in
+        the image uses it (libxml2 stays - tshark needs it anyway)."""
         final_stage = self._dockerfile_final_stage()
-        self.assertIn('libxml2', final_stage, 'Final stage must install the libxml2 runtime library')
-        self.assertIn('libxslt1.1', final_stage, 'Final stage must install the libxslt1.1 runtime library')
+        self.assertNotIn('-dev', final_stage)
+        self.assertNotIn('libxslt', final_stage)
+
+    def test_zircolite_venv_native_libraries_stripped(self):
+        """PyPI's wheels ship debug symbols (~21MB of the venv); they're
+        stripped in the builder stage - and scripts/check_zircolite_venv.py
+        loads every native library after the strip, so a library the strip
+        broke fails the build instead of a log analysis. The final stage
+        runs it again, against its own runtime libraries."""
+        with open(DOCKERFILE, 'r') as f:
+            content = f.read()
+        check = 'zircolite-venv/bin/python3 /tmp/check_zircolite_venv.py'
+        strip = content.index('-exec strip --strip-unneeded {} +')
+        self.assertLess(content.index('pdm sync --prod'), strip)
+        self.assertLess(strip, content.index(check))
+        final_stage = self._dockerfile_final_stage()
+        self.assertLess(final_stage.index('COPY --from=zircolite-builder /usr/local/lib/zircolite-venv'),
+                        final_stage.index(check))
 
     def test_dockerfile_venv_is_not_writable_by_the_app_user(self):
         """The Zircolite venv stays root-owned, like the rest of the image:
@@ -7909,9 +8000,9 @@ class TestDockerfile(unittest.TestCase):
         import sigma_analyzer
         with open(DOCKERFILE, 'r') as f:
             content = f.read()
-        # baked_in_rules_dir is a local inside setup_suricata_config(), not a
+        # baked_in_library_dir is a local inside setup_suricata_config(), not a
         # module constant like YARA/Sigma's, so this is hardcoded to match it.
-        self.assertIn('/usr/share/suricata/rules', content,
+        self.assertIn('/usr/share/suricata/rules-available', content,
                       'Dockerfile must bake Suricata rules at the directory setup_suricata_config() checks')
         self.assertIn(yara_analyzer.BAKED_IN_YARA_FILE, content,
                       'Dockerfile must write the baked-in YARA file at the exact path BAKED_IN_YARA_FILE points to')
@@ -7934,13 +8025,13 @@ class TestDockerfile(unittest.TestCase):
         """docker-compose.yml must map host port 8000 to container port 8000."""
         with open(DOCKER_COMPOSE, 'r') as f:
             content = f.read()
-        self.assertIn('"8000:8000"', content, 'docker-compose must map port 8000')
+        self.assertIn('- "127.0.0.1:8000:8000"', content, 'docker-compose must map port 8000')
 
     def test_docker_compose_uses_socrates_data_volume(self):
         """docker-compose.yml must mount ./socrates-data to /data."""
         with open(DOCKER_COMPOSE, 'r') as f:
             content = f.read()
-        self.assertIn('/data', content, 'docker-compose must mount data volume')
+        self.assertRegex(content, r'source: \./socrates-data\s+target: /data\b', 'docker-compose must mount ./socrates-data at /data')
 
     def test_docker_compose_podman_exists(self):
         """docker-compose.podman.yml must exist for Podman users."""
@@ -7970,7 +8061,7 @@ class TestDockerfile(unittest.TestCase):
 
 
 class TestVersionConsistency(unittest.TestCase):
-    """Locks in Release Checklist item 4: VERSION in socrates.py, the
+    """Locks in Release Checklist item 1: VERSION in socrates.py, the
     docs/api.md /api/version example, and the latest docs/release-notes.md
     heading must never disagree - previously just a "remember to bump all
     three together" step a human (or agent) could forget."""
@@ -8513,7 +8604,7 @@ class TestCSPEnforced(unittest.TestCase):
 
     def test_report_endpoint_tolerates_garbage(self):
         import urllib.request
-        for body in (b'not json', b'{"csp-report": ["a list"]}', b'{"csp-report": "a string"}',
+        for body in (b'not json', b'\xff\xfe not utf-8', b'{"csp-report": ["a list"]}', b'{"csp-report": "a string"}',
                      b'{"csp-report": {"effective-directive": 5, "document-uri": 7}}'):
             with self.subTest(body=body):
                 req = urllib.request.Request(
@@ -9071,3 +9162,94 @@ class TestRawBytesEndpoints(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+
+
+class TestUploadWhileAnalyzing(unittest.TestCase):
+    """REGRESSION: the same log uploaded again while its analysis was still
+    running (no events.db yet) started a second run in the same folder,
+    which imported every event twice. And a reanalyze overwrote the name
+    the user gave the analysis."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_a_running_analysis_is_deduped_as_processing(self):
+        import socrates
+        from suricata_analyzer import _set_phase
+        _set_phase(self.dir, 'logs')
+        committed = []
+        result = socrates.Handler._commit_file_or_return_ready(None, self.dir, 'a' * 32, ('events.db',),
+                                                                lambda: committed.append(True))
+        self.assertEqual(result, {'status': 'processing', 'md5': 'a' * 32, 'phase': 'logs'})
+        self.assertEqual(committed, [])
+
+    def test_a_reanalyze_keeps_the_users_name(self):
+        import socrates
+        socrates._write_name_if_missing(self.dir, 'upload.evtx')
+        with open(os.path.join(self.dir, 'name.txt'), 'w') as f:
+            f.write('My renamed analysis')
+        socrates._write_name_if_missing(self.dir, 'upload.evtx')
+        with open(os.path.join(self.dir, 'name.txt')) as f:
+            self.assertEqual(f.read(), 'My renamed analysis')
+
+
+class TestPhaseHeartbeat(unittest.TestCase):
+    """REGRESSION: .phase was written only when a phase started, so an
+    import running past config.STALE_THRESHOLD_SECONDS looked like one left
+    by a dead server - reported ready with a half-built events.db. A
+    running analysis's .phase is now touched every minute until cleared."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.phase = os.path.join(self.dir, '.phase')
+
+    def tearDown(self):
+        import suricata_analyzer
+        suricata_analyzer._forget_phase(self.dir)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _age(self, seconds):
+        old = time.time() - seconds
+        os.utime(self.phase, (old, old))
+
+    def test_a_running_phase_stays_fresh_past_the_threshold(self):
+        import config
+        import suricata_analyzer
+        suricata_analyzer._set_phase(self.dir, 'importing')
+        self._age(config.STALE_THRESHOLD_SECONDS + 60)
+        suricata_analyzer._beat()
+        self.assertEqual(suricata_analyzer.read_phase(self.dir), 'importing')
+
+    def test_without_a_beat_the_old_rule_still_applies(self):
+        """A server that died stops beating: its .phase goes stale."""
+        import config
+        import suricata_analyzer
+        with open(self.phase, 'w') as f:
+            f.write('importing')
+        self._age(config.STALE_THRESHOLD_SECONDS + 60)
+        suricata_analyzer._beat()
+        self.assertIsNone(suricata_analyzer.read_phase(self.dir))
+
+    def test_clearing_stops_the_beat_and_never_recreates_the_file(self):
+        import suricata_analyzer
+        suricata_analyzer._set_phase(self.dir, 'logs')
+        suricata_analyzer._clear_phase(self.dir)
+        suricata_analyzer._beat()
+        self.assertFalse(os.path.exists(self.phase))
+        self.assertNotIn(os.path.abspath(self.dir), suricata_analyzer._phase_heartbeats)
+
+    def test_a_phase_never_cleared_goes_stale_after_the_cap(self):
+        import config
+        import suricata_analyzer
+        suricata_analyzer._set_phase(self.dir, 'logs')
+        self._age(config.STALE_THRESHOLD_SECONDS + 60)
+        suricata_analyzer._beat(now=time.time() + config.PHASE_HEARTBEAT_MAX_SECONDS + 1)
+        self.assertNotIn(os.path.abspath(self.dir), suricata_analyzer._phase_heartbeats)
+        self.assertIsNone(suricata_analyzer.read_phase(self.dir))
+
+    def test_the_beat_is_well_inside_the_threshold(self):
+        import config
+        self.assertLess(config.PHASE_HEARTBEAT_SECONDS * 3, config.STALE_THRESHOLD_SECONDS)

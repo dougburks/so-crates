@@ -6,7 +6,7 @@ Findings pan) and the up-close record's detail rows (the up-close scene), each
 as left, top, width, height. Run it against the same server capture.py
 used, with the lab capture already analyzed there.
 
-Usage: python3 scripts/social_video/positions.py <md5> [--base-url URL] [--record knxip|irc]
+Usage: python3 scripts/social_video/positions.py <md5> [--base-url URL] [--record pcp|knxip|irc]
 """
 import argparse
 import asyncio
@@ -31,7 +31,7 @@ async def main(base_url, md5, record):
         page = await browser.new_page(viewport={'width': 1600, 'height': 3600})
         await page.goto(base_url, wait_until='networkidle')
         await page.evaluate("() => { localStorage.setItem('socrates_findingsInfoCollapsed', 'true');"
-                            " localStorage.setItem('socrates_welcomeSeen', 'true'); }")
+                            " localStorage.setItem('socrates_hideHelp', 'true'); }")
 
         async def open_card(section):
             await page.goto(f'{base_url}?file={md5}', wait_until='networkidle')
@@ -81,6 +81,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('md5')
     parser.add_argument('--base-url', default='http://127.0.0.1:8000/socrates.html')
-    parser.add_argument('--record', default='knxip', help="the up-close scene's record (capture.py's RECORDS)")
+    parser.add_argument('--record', default='pcp', help="the up-close scene's record (capture.py's RECORDS)")
     args = parser.parse_args()
     asyncio.run(main(args.base_url, args.md5, args.record))

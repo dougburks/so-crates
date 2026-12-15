@@ -23269,6 +23269,14 @@ class TestTsharkUI(unittest.TestCase):
                                               'response_bytes': 441, 'amplification': 147.0,
                                               'types': ['wsdp:Device', 'wprt:PrintDeviceType'],
                                               'xaddrs': ['http://10.1.0.120:5357/x/']}},
+        'small_service': {'event_type': 'small_service', 'small_service': {
+            'service': 'chargen', 'transport': 'udp', 'sent': '.', 'answer': '!"#$%&', 'answered': True,
+            'requests': 1, 'request_bytes': 1, 'responses': 1, 'response_bytes': 518, 'amplification': 518.0}},
+        'pcp': {'event_type': 'pcp', 'pcp': {
+            'version': 'NAT-PMP', 'opcode': 'map TCP', 'mapped_protocol': 'TCP', 'internal_port': 3389,
+            'requested_external_port': 3389, 'requested_lifetime': 600, 'external_client': True, 'answered': True,
+            'result': 'success', 'external_port': 3389, 'lifetime': 600, 'mapped': True,
+            'external_address': '203.0.113.5', 'request_bytes': 12, 'response_bytes': 16, 'amplification': 1.3}},
         'knxip': {'event_type': 'knxip', 'knxip': {'services': {'Connect Request': 1, 'Tunnelling Request': 2},
                                                   'status': 'accepted', 'tunnel_address': '1.1.250', 'answered': True,
                                                   'device': {'name': 'Office IP Interface'},
@@ -23443,6 +23451,8 @@ class TestTsharkUI(unittest.TestCase):
         'slp': ['Service Request', 'service:VMwareInfrastructure', 'DEFAULT',
                 'service:VMwareInfrastructure://esx01.example.org', 'Service Reply', 'OK', '2'],
         'wsd': ['invalid', 'wsdp:Device, wprt:PrintDeviceType', 'http://10.1.0.120:5357/x/', '10.1.0.120', 'yes', '3', '147'],
+        'small_service': ['chargen', '.', '!"#$%&', 'yes', '1', '518', '518'],
+        'pcp': ['NAT-PMP', 'map TCP', '3389', '3389', '203.0.113.5', 'success', 'yes'],
         'knxip': ['Connect Request, Tunnelling Request', 'Office IP Interface', '1.1.250', 'accepted', '1/2/3, 2/1/10',
                   'Master_Reset 1.1.5, Memory_Write 1.1.5', 'yes'],
         'stun': ['Allocate', 'success', '2', '203.0.113.50:40002', '192.0.2.30:50000', 'fixture-client 1.0', 'turnuser'],
@@ -23568,7 +23578,7 @@ class TestTsharkUI(unittest.TestCase):
         import db
         from tests.jsdom_helper import js_statements
         cols = js_statements("""window.__jsdom_result = Object.fromEntries(
-            ['llmnr', 'nbns', 's7comm', 'ssdp', 'telnet', 'iec104', 'iec104_point', 'bacnet', 'bacnet_property', 'bacnet_device', 'opcua', 'opcua_action', 'mms', 'mms_action', 'pn_dcp', 'pn_device', 'mongodb', 'mongodb_action', 'rsh', 'openvpn', 'wireguard', 'tns', 'tns_statement', 'memcache', 'fins', 'fins_action', 'hart_ip', 'hart_ip_action', 'raknet', 'tacacs', 'synphasor', 'ecat', 'mysql', 'mysql_statement', 'mssql', 'mssql_statement', 'redis', 'redis_command', 'zabbix', 'irc', 'goose', 'browser', 'lldp', 'cdp', 'dhcpv6', 'syslog', 'dtls', 'tls_failure', 'rpc', 'socks', 'radius', 'stun', 'coap', 'slp', 'wsd', 'knxip', 'ipmi', 'l2tp', 'rip', 'tunnel', 'xdmcp'].map(t => [t, getColumnsForType(t).slice(6)]));""")
+            ['llmnr', 'nbns', 's7comm', 'ssdp', 'telnet', 'iec104', 'iec104_point', 'bacnet', 'bacnet_property', 'bacnet_device', 'opcua', 'opcua_action', 'mms', 'mms_action', 'pn_dcp', 'pn_device', 'mongodb', 'mongodb_action', 'rsh', 'openvpn', 'wireguard', 'tns', 'tns_statement', 'memcache', 'fins', 'fins_action', 'hart_ip', 'hart_ip_action', 'raknet', 'tacacs', 'synphasor', 'ecat', 'mysql', 'mysql_statement', 'mssql', 'mssql_statement', 'redis', 'redis_command', 'zabbix', 'irc', 'goose', 'browser', 'lldp', 'cdp', 'dhcpv6', 'syslog', 'dtls', 'tls_failure', 'rpc', 'socks', 'radius', 'stun', 'coap', 'slp', 'wsd', 'small_service', 'pcp', 'knxip', 'ipmi', 'l2tp', 'rip', 'tunnel', 'xdmcp'].map(t => [t, getColumnsForType(t).slice(6)]));""")
         for t, columns in cols.items():
             self.assertEqual(list(db.AGGREGATION_JSON_PATHS[t]), columns, t)
 
@@ -24078,3 +24088,44 @@ class TestHostileRecordRendering(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+
+
+class TestAmplificationPivotValue(unittest.TestCase):
+    """REGRESSION: the detail panel shows amplification formatted (`3.5×`),
+    but its column compares the raw number (`3.5`) - the pivot must carry
+    the raw value, or Include/Only match nothing."""
+
+    def _pivot(self, event, label):
+        from tests.jsdom_helper import js_statements
+        result = js_statements('''
+            var div = document.createElement('div');
+            div.innerHTML = formatEvent(''' + json.dumps(event) + ''');
+            var span = Array.from(div.querySelectorAll('[data-detail-pivot]')).find(function(s) {
+                return JSON.parse(decodeURIComponent(s.dataset.detailPivot))[0] === ''' + json.dumps(label) + ''';
+            });
+            window.__jsdom_result = { text: span ? span.textContent : null,
+                pair: span ? JSON.parse(decodeURIComponent(span.dataset.detailPivot)) : null };
+        ''')
+        return result
+
+    def _event(self, etype, body):
+        return {'event_type': etype, 'timestamp': '2026-01-01T00:00:00', 'proto': 'UDP',
+                'src_ip': '10.0.0.5', 'src_port': 5000, 'dest_ip': '10.0.0.9', 'dest_port': 19, etype: body}
+
+    def test_small_service(self):
+        r = self._pivot(self._event('small_service', {'service': 'chargen', 'transport': 'udp', 'request_bytes': 2,
+                                                      'response_bytes': 7, 'responses': 1, 'answered': True,
+                                                      'amplification': 3.5}), 'Amplification')
+        self.assertEqual(r['text'], '3.5×')
+        self.assertEqual(r['pair'], ['Amplification', '3.5'])
+
+    def test_wsd(self):
+        r = self._pivot(self._event('wsd', {'action': 'Probe', 'responses': 1, 'response_bytes': 900,
+                                            'amplification': 12.5}), 'Amplification')
+        self.assertEqual(r['pair'], ['Amplification', '12.5'])
+
+    def test_memcache(self):
+        r = self._pivot(self._event('memcache', {'command': 'stats', 'request_bytes': 15, 'response_bytes': 1500,
+                                                 'amplification': 100}), 'Amplification')
+        self.assertEqual(r['text'], '100× (UDP)')
+        self.assertEqual(r['pair'], ['Amplification', '100'])

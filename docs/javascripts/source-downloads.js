@@ -1,5 +1,6 @@
 // Adds the container image's total download count to the repository
-// widget, after Material's own stars/forks. The count is read at build
+// widget, after Material's own tag and stars (its fork count is hidden by
+// docs/stylesheets/source-facts.css). The count is read at build
 // time (hooks/ghcr_downloads.py) and passed in data-md-downloads, since
 // GitHub offers no public API for it. Material renders its facts list only
 // once its GitHub API fetch returns, so wait for that list and append to it.

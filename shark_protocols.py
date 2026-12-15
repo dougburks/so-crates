@@ -2276,7 +2276,6 @@ class WSDiscovery:
 # answered. Read from the frame's bytes, which tshark's KNXnet/IP
 # dissector covers whole (@kip).
 
-KNXIP_PORT = 3671
 _KNXIP_SERVICES = {
     0x0201: 'Search Request', 0x0202: 'Search Response', 0x0203: 'Description Request',
     0x0204: 'Description Response', 0x0205: 'Connect Request', 0x0206: 'Connect Response',
@@ -2535,6 +2534,377 @@ class KNXnetIP:
                 management.append(entry)
 
     def finish(self):
+        return self.records
+
+
+# ---------------------------------------------------------------- Small services
+#
+# The "small services" of RFC 862-868 - echo (7), daytime (13), chargen
+# (19) and time (37), over TCP and UDP - which Suricata doesn't parse.
+# Nothing modern needs them, but old routers, printers, Windows' Simple
+# TCP/IP Services and embedded stacks still answer, and over UDP each is a
+# reflector: chargen sends hundreds of bytes back for one, echo bounces
+# whatever it's sent (two of them aimed at each other loop forever).
+# Internet scanners probe all four. One record per flow: the bytes each
+# way, the start of what was sent, the start of the answer - a daytime
+# server's clock as it wrote it, a time server's as a date - and, for a UDP
+# flow that was answered, its amplification.
+
+_SMALL_SERVICES = {7: 'echo', 13: 'daytime', 19: 'chargen', 37: 'time'}
+_SMALL_SERVICE_SNIPPET = 100
+_TIME_EPOCH = 2208988800        # RFC 868 counts seconds from 1900, Unix from 1970
+
+
+def _snippet(raw, limit=_SMALL_SERVICE_SNIPPET):
+    """The start of a message's bytes as ASCII text, any other byte as '.'."""
+    return ''.join(chr(b) if 32 <= b < 127 else '.' for b in raw[:limit])
+
+
+def _time_answer(raw):
+    """An RFC 868 time server's 32-bit count of seconds since 1900 as a date."""
+    if len(raw) < 4:
+        return _snippet(raw)
+    import datetime
+    seconds = struct.unpack('!I', raw[:4])[0] - _TIME_EPOCH
+    try:
+        return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    except (OverflowError, OSError, ValueError):
+        return str(seconds)
+
+
+class SmallService:
+    """echo, daytime, chargen and time - see the comment above."""
+    event_type = 'small_service'
+    app_protos = tuple(_SMALL_SERVICES.values())
+    fields = tuple('@' + name for name in _SMALL_SERVICES.values())
+
+    def __init__(self):
+        self.flows = {}          # flow key -> [flow, first seen, body, first request's time]
+
+    def feed(self, pkt, v):
+        sport, dport = _int(pkt.sport), _int(pkt.dport)
+        if sport == dport and _SMALL_SERVICES.get(dport) == pkt.app:
+            # Two services aimed at each other (echo 7 <-> 7): the flow's
+            # client is the one that spoke first
+            from_client = pkt.src == pkt.flow.client
+        elif _SMALL_SERVICES.get(dport) == pkt.app:
+            from_client = True
+        elif _SMALL_SERVICES.get(sport) == pkt.app:
+            from_client = False
+        else:
+            return
+        raw = _hex(_first(v['@' + pkt.app]))
+        entry = self.flows.get(pkt.flow.key)
+        if entry is None:
+            body = {'service': pkt.app, 'transport': pkt.flow.proto.lower(), 'requests': 0, 'request_bytes': 0,
+                    'responses': 0, 'response_bytes': 0}
+            entry = self.flows[pkt.flow.key] = [pkt.flow, pkt.when, body, None]
+        body = entry[2]
+        if from_client:
+            body['requests'] += 1
+            body['request_bytes'] += len(raw)
+            if raw and 'sent' not in body:
+                body['sent'] = _snippet(raw)
+            if entry[3] is None:
+                entry[3] = pkt.when
+            return
+        body['responses'] += 1
+        body['response_bytes'] += len(raw)
+        if raw and 'answer' not in body:
+            body['answer'] = _time_answer(raw) if pkt.app == 'time' else \
+                _snippet(raw.strip() if pkt.app == 'daytime' else raw)
+            if entry[3] is not None:
+                body['response_time'] = round(pkt.when - entry[3], 6)
+
+    def finish(self):
+        records = []
+        for flow, first, body, _asked in self.flows.values():
+            body = dict(body)
+            # An empty datagram - RFC 868's UDP time request, a probe of
+            # echo or chargen - carries no field, so it was never fed: the
+            # flow's own count of the client's packets has it
+            if body['transport'] == 'udp' and _SMALL_SERVICES.get(flow.sport) == body['service'] and \
+                    flow.cport != flow.sport and flow.pkts_ts > body['requests']:
+                body['requests'] = flow.pkts_ts
+                first = min(first, flow.first)
+            body['answered'] = body['responses'] > 0
+            if body['transport'] == 'udp' and body['answered'] and body['request_bytes']:
+                body['amplification'] = round(body['response_bytes'] / body['request_bytes'], 1)
+            records.append((flow, first, self.event_type, body))
+        return records
+
+
+# ---------------------------------------------------------------- NAT-PMP and PCP
+#
+# NAT-PMP (RFC 6886) and its successor the Port Control Protocol (PCP,
+# RFC 6887), UDP 5351 - which Suricata doesn't parse: how an app on the LAN
+# asks its router for the router's public address, and to open an inbound
+# port to it (games, BitTorrent, VoIP, cameras - and malware wanting a way
+# in). tshark's PCP dissector claims the port and shows NAT-PMP (version 0)
+# as a malformed PCP message, so both are read here from the message's
+# bytes. One record per request and its answer: the version, the opcode
+# (external address, map TCP or UDP, PCP's MAP, PEER and ANNOUNCE), the
+# mapping asked for and the one granted, the router's external address,
+# the result, and the bytes each way. A router's own announcement of its
+# address (to 224.0.0.1:5350), or a reply to a request from before the
+# capture, is a record of its own.
+#
+# Both are meant to answer only the LAN: a router that answers a request
+# from an address that isn't private (external_client) tells anyone its
+# public address - and, if it grants a mapping, opens ports for them, as
+# Rapid7 found 1.2 million routers doing in 2014. Internet scanners probe
+# for both. What isn't NAT-PMP or PCP at all - a scanner's TFTP or DNS sent
+# to the port - is recorded as 'invalid', with the start of what was sent.
+
+_PCP_PORT = 5351
+_PCP_ANNOUNCE_PORT = 5350
+_NATPMP_ADDRESS_REQUEST_MAX = 4
+_NATPMP_OPCODES = {0: 'external address', 1: 'map UDP', 2: 'map TCP'}
+_NATPMP_RESULTS = {0: 'success', 1: 'unsupported version', 2: 'not authorized', 3: 'network failure',
+                   4: 'out of resources', 5: 'unsupported opcode'}
+_PCP_OPCODES = {0: 'ANNOUNCE', 1: 'MAP', 2: 'PEER'}
+_PCP_RESULTS = {0: 'success', 1: 'unsupported version', 2: 'not authorized', 3: 'malformed request',
+                4: 'unsupported opcode', 5: 'unsupported option', 6: 'malformed option', 7: 'network failure',
+                8: 'no resources', 9: 'unsupported protocol', 10: 'user exceeded quota',
+                11: 'cannot provide external', 12: 'address mismatch', 13: 'excessive remote peers'}
+_PCP_OPTIONS = {1: 'THIRD_PARTY', 2: 'PREFER_FAILURE', 3: 'FILTER'}
+_PCP_MAX_SIZE = 1100            # RFC 6887's largest message
+_PCP_MAX_OPTIONS = 20
+# How long after a request its answers can come: NAT-PMP's nine
+# transmissions, its wait doubling from 250 ms, take 128 s; PCP's are sooner
+_PCP_ANSWER_WINDOW = 128
+_IP_PROTOCOL_NAMES = {0: 'all', 1: 'ICMP', 6: 'TCP', 17: 'UDP', 58: 'ICMPv6', 132: 'SCTP'}
+# Addresses a router's own LAN can have: private, carrier-grade NAT,
+# link-local, loopback - not the documentation or benchmarking ranges,
+# which ipaddress counts as private
+_INTERNAL_NETWORKS = None
+
+
+def _internal_address(address):
+    global _INTERNAL_NETWORKS
+    import ipaddress
+    if _INTERNAL_NETWORKS is None:
+        _INTERNAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+            '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '169.254.0.0/16', '127.0.0.0/8',
+            'fc00::/7', 'fe80::/10', '::1/128'))
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return True             # nothing to judge it by - don't call it external
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if ip.version == 6:
+        # A LAN's IPv6 clients have global addresses (PCP's IPv6 firewall
+        # pinholes are its main use there), so there's nothing to judge
+        # one by without the router's own prefix
+        return True
+    return any(ip in network for network in _INTERNAL_NETWORKS if network.version == ip.version)
+
+
+def _pcp_address(raw):
+    """PCP's 16-byte address field: an IPv4-mapped one as IPv4, else IPv6."""
+    if raw[:12] == b'\0' * 10 + b'\xff\xff':
+        return socket.inet_ntoa(raw[12:16])
+    return ipv6_exploded(socket.inet_ntop(socket.AF_INET6, raw))
+
+
+def _natpmp_parse(raw, op):
+    response, code = op >= 128, op & 0x7f
+    out = {'version': 'NAT-PMP', 'opcode': _NATPMP_OPCODES.get(code, f'opcode {code}')}
+    if code not in _NATPMP_OPCODES:
+        # An opcode NAT-PMP doesn't have (a scanner's): the router answers
+        # with just the header, result 5 (unsupported opcode)
+        if not response:
+            return False, out
+        if len(raw) < 8:
+            return None
+        result, epoch = struct.unpack('!HI', raw[2:8])
+        out.update(result=_NATPMP_RESULTS.get(result, f'result {result}'), epoch=epoch)
+        return True, out
+    if code:
+        out['mapped_protocol'] = 'UDP' if code == 1 else 'TCP'
+    if not response:
+        if code == 0:
+            # (scanners pad it to 3 or 4 bytes; routers answer those too)
+            return (False, out) if len(raw) <= _NATPMP_ADDRESS_REQUEST_MAX else None
+        if len(raw) != 12:
+            return None
+        internal, external, lifetime = struct.unpack('!HHI', raw[4:12])
+        out.update(internal_port=internal, requested_external_port=external, requested_lifetime=lifetime)
+        if lifetime == 0:
+            out['delete'] = True
+        return False, out
+    if len(raw) < 8:
+        return None
+    result, epoch = struct.unpack('!HI', raw[2:8])
+    out.update(result=_NATPMP_RESULTS.get(result, f'result {result}'), epoch=epoch)
+    if result == 0 and code == 0 and len(raw) >= 12:
+        out['external_address'] = socket.inet_ntoa(raw[8:12])
+    elif result == 0 and code and len(raw) >= 16:
+        internal, external, lifetime = struct.unpack('!HHI', raw[8:16])
+        out.update(internal_port=internal, external_port=external, lifetime=lifetime)
+    return True, out
+
+
+def _pcp_options(raw, at, out):
+    options = []
+    while at + 4 <= len(raw) and len(options) < _PCP_MAX_OPTIONS:
+        code, _reserved, length = struct.unpack('!BBH', raw[at:at + 4])
+        data = raw[at + 4:at + 4 + length]
+        if len(data) < length:
+            break
+        if code == 1 and length == 16:
+            out['third_party'] = _pcp_address(data)
+        elif code == 3 and length == 20:
+            peer, prefix = _pcp_address(data[4:20]), data[1]
+            if ':' not in peer and prefix >= 96:
+                prefix -= 96        # an IPv4-mapped address's prefix counts its 96 mapping bits
+            out.setdefault('filters', []).append(f'{peer}/{prefix} port {struct.unpack("!H", data[2:4])[0]}')
+        name = _PCP_OPTIONS.get(code, f'option {code}')
+        if name not in options:
+            options.append(name)
+        at += 4 + length + (-length % 4)
+    if options:
+        out['options'] = options
+
+
+def _pcp_parse(raw, op):
+    if len(raw) < 24 or len(raw) > _PCP_MAX_SIZE or len(raw) % 4:
+        return None
+    response, code = bool(op & 0x80), op & 0x7f
+    out = {'version': 'PCP', 'opcode': _PCP_OPCODES.get(code, f'opcode {code}')}
+    if response:
+        lifetime, epoch = struct.unpack('!II', raw[4:12])
+        out.update(result=_PCP_RESULTS.get(raw[3], f'result {raw[3]}'), lifetime=lifetime, epoch=epoch)
+    else:
+        lifetime = struct.unpack('!I', raw[4:8])[0]
+        out.update(requested_lifetime=lifetime, client_ip=_pcp_address(raw[8:24]))
+    at = 24
+    if code in (1, 2):
+        if len(raw) < at + 36:
+            return None
+        proto, internal, external = raw[at + 12], *struct.unpack('!HH', raw[at + 16:at + 20])
+        external_ip = _pcp_address(raw[at + 20:at + 36])
+        out.update(mapped_protocol=_IP_PROTOCOL_NAMES.get(proto, str(proto)), internal_port=internal)
+        if response:
+            if out['result'] == 'success':
+                out.update(external_port=external, external_address=external_ip)
+        else:
+            if external:
+                out['requested_external_port'] = external
+            if external_ip not in ('0.0.0.0', ipv6_exploded('::')):
+                out['requested_external_address'] = external_ip
+            if lifetime == 0:
+                out['delete'] = True
+        at += 36
+        if code == 2:
+            if len(raw) < at + 20:
+                return None
+            port, peer = struct.unpack('!H', raw[at:at + 2])[0], _pcp_address(raw[at + 4:at + 20])
+            out['remote_peer'] = f'[{peer}]:{port}' if ':' in peer else f'{peer}:{port}'
+            at += 20
+    # An unknown opcode's own data comes first, and its length is unknown
+    if code in _PCP_OPCODES:
+        _pcp_options(raw, at, out)
+    return response, out
+
+
+def _port_control_parse(raw):
+    """A NAT-PMP or PCP message's bytes as (is a response, its fields) -
+    None for anything that is neither."""
+    if len(raw) < 2:
+        return None
+    if raw[0] == 0:
+        return _natpmp_parse(raw, raw[1])
+    if raw[0] == 2:
+        return _pcp_parse(raw, raw[1])
+    return None
+
+
+class PortControl:
+    """NAT-PMP and PCP - see the comment above."""
+    event_type = 'pcp'
+    app_protos = ('portcontrol', 'nat-pmp')
+    fields = ('@portcontrol', '@nat-pmp')
+
+    def __init__(self):
+        self.records = []
+        self.on_flow = {}        # flow key -> [its latest request's body, its bytes, when, asker]
+
+    def feed(self, pkt, v):
+        sport, dport = _int(pkt.sport), _int(pkt.dport)
+        raw = _hex(_first(v['@portcontrol']) or _first(v['@nat-pmp']))
+        if not raw:
+            return
+        parsed = _port_control_parse(raw)
+        if dport == _PCP_PORT and sport != _PCP_PORT:
+            self._request(pkt, raw, parsed)
+        elif sport == _PCP_PORT or dport == _PCP_ANNOUNCE_PORT:
+            self._reply(pkt, raw, parsed)
+
+    def _request(self, pkt, raw, parsed):
+        open_request = self.on_flow.get(pkt.flow.key)
+        # A client repeats a request until it's answered (NAT-PMP doubles
+        # its wait each time) - the same bytes again are one request
+        if open_request and open_request[1] == raw and 'responses' not in open_request[0]:
+            body = open_request[0]
+            body['transmissions'] = body.get('transmissions', 1) + 1
+            return
+        if parsed and not parsed[0]:
+            body = dict(parsed[1])
+        else:
+            body = {'version': 'invalid', 'payload': _snippet(raw)}
+        body['request_bytes'] = len(raw)
+        if not _internal_address(pkt.src):
+            body['external_client'] = True
+        self.records.append((pkt.flow, pkt.when, self.event_type, body))
+        self.on_flow[pkt.flow.key] = [body, raw, pkt.when, pkt.src]
+
+    def _reply(self, pkt, raw, parsed):
+        fields = parsed[1] if parsed and parsed[0] else None
+        open_request = self.on_flow.get(pkt.flow.key)
+        if open_request is None or open_request[3] != pkt.dst:
+            # A router announcing its address, or a reply to a request from
+            # before the capture
+            body = dict(fields) if fields else {'version': 'invalid', 'payload': _snippet(raw)}
+            body['response_bytes'] = len(raw)
+            if _to_group(pkt):
+                body['announcement'] = True
+            self.records.append((pkt.flow, pkt.when, self.event_type, body))
+            return
+        body, _raw, started, _asker = open_request
+        if pkt.when - started > _PCP_ANSWER_WINDOW:
+            # Long after the request: the server's own unsolicited response
+            # (RFC 6887 14.2 - its epoch or address changed), not an answer
+            del self.on_flow[pkt.flow.key]
+            self._reply(pkt, raw, parsed)
+            return
+        body['responses'] = body.get('responses', 0) + 1
+        body['response_bytes'] = body.get('response_bytes', 0) + len(raw)
+        if body['responses'] > 1:
+            return
+        body['response_time'] = round(pkt.when - started, 6)
+        if fields is None:
+            body['result'] = 'invalid'
+            return
+        if fields['version'] != body['version']:
+            body['response_version'] = fields['version']
+        for key in ('result', 'epoch', 'lifetime', 'external_port', 'external_address', 'options', 'third_party'):
+            if key in fields:
+                body['response_options' if key == 'options' else key] = fields[key]
+        if 'internal_port' not in body and 'internal_port' in fields:
+            body['internal_port'] = fields['internal_port']
+
+    def finish(self):
+        for _flow, _when, _type, body in self.records:
+            if 'request_bytes' not in body:
+                continue
+            body['answered'] = 'responses' in body
+            if body['answered'] and body['request_bytes']:
+                body['amplification'] = round(body['response_bytes'] / body['request_bytes'], 1)
+            if body['answered'] and body.get('result') == 'success' and body.get('lifetime') and \
+                    'external_port' in body:
+                body['mapped'] = True
         return self.records
 
 
@@ -7798,7 +8168,7 @@ def _pdus(layer):
 
 # Every protocol with records here, from tshark's fields, in the order their
 # fields follow the base fields in tshark's output.
-PROTOCOLS = (LLMNR, NBNS, DHCPv6, Syslog, DTLS, RPC, SOCKS, RADIUS, STUN, CoAP, SLP, IPMI, L2TP, RIP, XDMCP, SSDP, WSDiscovery, KNXnetIP, S7comm, Telnet, IEC104, BACnet, GOOSE, Browser, LLDP, CDP, PNDCP, RShell, OpenVPN, WireGuard, TNS, Memcache, FINS, HARTIP, RakNet, TACACS, Synphasor, ECAT, MySQL, TDS, Redis, Zabbix, IRC)
+PROTOCOLS = (LLMNR, NBNS, DHCPv6, Syslog, DTLS, RPC, SOCKS, RADIUS, STUN, CoAP, SLP, IPMI, L2TP, RIP, XDMCP, SSDP, WSDiscovery, KNXnetIP, SmallService, PortControl, S7comm, Telnet, IEC104, BACnet, GOOSE, Browser, LLDP, CDP, PNDCP, RShell, OpenVPN, WireGuard, TNS, Memcache, FINS, HARTIP, RakNet, TACACS, Synphasor, ECAT, MySQL, TDS, Redis, Zabbix, IRC)
 # ... and from the structured pass (shark_analyzer._structured_pass): for
 # a protocol whose messages nest, which flat fields can't keep apart
 # (several commands per packet, a token inside a command).
